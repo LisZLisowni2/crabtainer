@@ -800,15 +800,11 @@ async fn main() {
             if let Some(id) = search_id_by_name(name.clone()).await {
                 let path = CrabtainerPaths::runtime_dir().join(id);
 
-                if let Ok(cfg_str) = std::fs::read_to_string(path) {
-                    match serde_json::from_str::<RuntimeConfig>(&cfg_str) {
-                        Ok(cfg) => {
-                            println!("{:?}", cfg);
-                        }
-                        Err(e) => {
-                            eprintln!("[ERROR] Failed to read config: {}", e);
-                        }
-                    }
+                if let Ok(cfg_str) = std::fs::read_to_string(path.join("config.json"))
+                    && let Ok(cfg) = serde_json::from_str::<RuntimeConfig>(&cfg_str)
+                    && let Ok(cfg_pretty) = serde_json::to_string_pretty(&cfg)
+                {
+                    println!("{}", cfg_pretty);
                 }
             } else {
                 eprintln!("[ERROR] Container '{}' not found", name)
