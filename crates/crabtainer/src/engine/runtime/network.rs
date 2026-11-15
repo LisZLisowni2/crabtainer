@@ -25,6 +25,111 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+use crate::engine::support::paths::CrabtainerPaths;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Network {
+    pub name: String,
+    pub bridge_name: String,
+    pub subnet: Ipv4Net,
+}
+
+impl Network {
+    pub fn default_network() -> Self {
+        Self {
+            name: "default".to_string(),
+            bridge_name: "crabtainer0".to_string(),
+            subnet: "172.19.0.0/16".parse().unwrap(),
+        }
+    }
+
+    pub fn base_dir(&self) -> PathBuf {
+        CrabtainerPaths::networks_dir().join(&self.name)
+    }
+
+    pub fn ipam_path(&self) -> PathBuf {
+        self.base_dir().join("ipam.json")
+    }
+
+    pub fn gateway(&self) -> Ipv4Addr {
+        self.subnet.hosts().next().unwrap()
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.subnet.prefix_len()
+    }
+
+    pub fn all() -> Vec<Network> {
+        let store = CrabtainerPaths::networks_dir();
+        let mut nets: Vec<Network> = fs::read_dir(store)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| fs::read_to_string(e.path().join("network.json")).ok())
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .collect();
+
+        if !nets.iter().any(|n| n.name == "default") {
+            nets.push(Network::default_network());
+        }
+        nets
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let dir = self.base_dir();
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("network.json"),
+            serde_json::to_string_pretty(self)?,
+        )
+    }
+
+    pub fn new_named(
+        name: &str,
+        subnet: Option<&str>,
+        existing: &[Network],
+    ) -> Result<Network, String> {
+        if existing.iter().any(|n| n.name == name) {
+            return Err(format!("Network {} already exists", name));
+        }
+
+        let subnet: Ipv4Net = match subnet {
+            Some(s) => s
+                .parse()
+                .map_err(|_| format!("Invalid subnet: {}", subnet.unwrap()))?,
+            None => (20..=31u8)
+                .map(|b| Ipv4Net::new(Ipv4Addr::new(172, b, 0, 0), 16).unwrap())
+                .find(|c| {
+                    !existing
+                        .iter()
+                        .any(|n| n.subnet.contains(c) || c.contains(&n.subnet))
+                })
+                .ok_or("No free subnet left")?,
+        };
+
+        if existing
+            .iter()
+            .any(|n| n.subnet.contains(&subnet) || subnet.contains(&n.subnet))
+        {
+            return Err(format!(
+                "Subnet {} overlaps with an existing network",
+                subnet
+            ));
+        }
+
+        let bridge_name = (0..)
+            .map(|i| format!("crabtainer{}", i))
+            .find(|b| !existing.iter().any(|n| &n.bridge_name == b))
+            .unwrap();
+
+        Ok(Network {
+            name: name.into(),
+            bridge_name,
+            subnet,
+        })
+    }
+}
+
 /// Manages bridge networking for the container runtime.
 ///
 /// Owns an rtnetlink [`Handle`] plus the identity of the shared bridge
@@ -255,19 +360,15 @@ impl NetworkManager {
     /// # Errors
     ///
     /// Fails when a netlink connection cannot be established.
-    pub async fn new(
-        bridge_name: String,
-        gateway_ip: Ipv4Addr,
-        subnet_prefix: u8,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn new(net: &Network) -> Result<Self, Box<dyn std::error::Error>> {
         let (connection, handle, _) = new_connection()?;
         tokio::spawn(connection);
 
         Ok(Self {
             handle,
-            bridge_name,
-            gateway_ip,
-            subnet_prefix,
+            bridge_name: net.bridge_name.clone(),
+            gateway_ip: net.subnet.hosts().next().unwrap(),
+            subnet_prefix: net.subnet.prefix_len(),
         })
     }
 
@@ -279,13 +380,11 @@ impl NetworkManager {
     /// # Errors
     ///
     /// Fails if any netlink operation or iptables call fails.
-    pub async fn init_global_network(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn ensure_network(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.get_link_index(self.bridge_name.as_str()).await.is_ok() {
-            println!("[NETWORK WARN] Global network currently initialized. Skipping");
             return Ok(());
         }
 
-        println!("[NETWORK] Creating new global network");
         self.handle
             .link()
             .add(LinkBridge::new(self.bridge_name.as_str()).build())
@@ -322,8 +421,10 @@ impl NetworkManager {
 
         println!("[NETWORK] Setting iptables rules");
         self.add_iptables_rules(
-            self.bridge_name.as_str(),
-            format!("172.19.0.0/{}", self.subnet_prefix).as_str(),
+            self.bridge_name.clone(),
+            Ipv4Net::new(self.gateway_ip, self.subnet_prefix)?
+                .trunc()
+                .to_string(),
         )
         .await?;
 
@@ -347,8 +448,8 @@ impl NetworkManager {
     /// Fails if iptables cannot be invoked or a chain/rule cannot be managed.
     pub async fn add_iptables_rules(
         &self,
-        bridge_name: &str,
-        subnet_mask: &str,
+        bridge_name: String,
+        subnet_mask: String,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ipt = iptables::new(false)?;
 

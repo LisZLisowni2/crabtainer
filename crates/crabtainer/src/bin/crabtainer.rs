@@ -15,6 +15,7 @@ use crabtainer::engine::build::builder::build_layout;
 use crabtainer::engine::build::publish::publish_layout;
 use crabtainer::engine::runtime::container::{run_container, spawn_detach_container};
 use crabtainer::engine::runtime::exec::ExecOptions;
+use crabtainer::engine::runtime::network::{Network, NetworkManager};
 use crabtainer::engine::runtime::options::{
     ContainerOptions, ContainerStatus, RestartPolicy, RuntimeConfig,
 };
@@ -173,6 +174,24 @@ enum Commands {
         #[command(subcommand)]
         action: VolumeActions,
     },
+
+    Network {
+        #[command(subcommand)]
+        action: NetworkActions,
+    },
+}
+
+#[derive(Subcommand)]
+enum NetworkActions {
+    /// Create a new network
+    Create {
+        name: String,
+        #[arg(long)]
+        subnet: Option<String>,
+    },
+
+    /// List all networks
+    Ls,
 }
 
 /// Subcommands for managing persistent volumes.
@@ -825,6 +844,35 @@ async fn main() {
                 eprintln!("[ERROR] Container '{}' not found", name);
             }
         }
+        Commands::Network { action } => match action {
+            NetworkActions::Ls => {
+                println!("{:<20} {:<15} {:<18}", "NETWORK", "BRIDGE", "SUBNET");
+                for n in Network::all() {
+                    println!("{:<20} {:<15} {:<18}", n.name, n.bridge_name, n.subnet);
+                }
+            }
+            NetworkActions::Create { name, subnet } => {
+                let existing = Network::all();
+
+                let net = match Network::new_named(&name, subnet.as_deref(), &existing) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        println!("{}", e);
+                        return;
+                    }
+                };
+
+                net.save().expect("Failed to save network");
+                let manager = NetworkManager::new(&net)
+                    .await
+                    .expect("Failed to open netlink");
+                manager
+                    .ensure_network()
+                    .await
+                    .expect("Failed to create bridge");
+                println!("{}", &net.name);
+            }
+        },
     }
 }
 

@@ -5,7 +5,7 @@
 //! whose [`RestartPolicy`] says it should still be running.
 
 use crate::engine::runtime::container::spawn_detach_container;
-use crate::engine::runtime::network::Ipam;
+use crate::engine::runtime::network::{Ipam, Network};
 use crate::engine::runtime::options::{
     ContainerOptions, ContainerStatus, RestartPolicy, RuntimeConfig,
 };
@@ -36,10 +36,9 @@ pub async fn autostart_detached() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let ipam = Ipam::new(
-        "172.19.0.1/16",
-        CrabtainerPaths::base_dir().join("config.json"),
-    )?;
+    let net = Network::default_network();
+
+    let ipam = Ipam::new(&net.subnet.to_string(), net.ipam_path())?;
 
     for entry in runtime_dir.read_dir()? {
         let path = entry?.path();

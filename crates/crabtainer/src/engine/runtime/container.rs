@@ -8,7 +8,7 @@
 //! ([`spawn_detach_container`]) execution live here.
 
 use crate::engine::runtime::cgroups::{attach_process_to_cgroup, setup_cgroups};
-use crate::engine::runtime::network::{Ipam, NetworkManager};
+use crate::engine::runtime::network::{Ipam, Network, NetworkManager};
 use crate::engine::runtime::options::{ContainerOptions, ContainerStatus};
 use crate::engine::runtime::refresh::save_boot_id;
 use crate::engine::runtime::volume::VolumeConfig;
@@ -26,7 +26,6 @@ use rand::RngExt;
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
-use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
@@ -122,18 +121,13 @@ pub async fn spawn_detach_container(
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("[HOST] Spawning container {}...", container_id);
 
-    let bridge_name = "crabtainer0";
-    let subnet_mask = "172.19.0.1/16";
-    let network_manager =
-        NetworkManager::new(bridge_name.to_string(), Ipv4Addr::new(172, 19, 0, 1), 16)
-            .await
-            .map_err(|e| e.to_string())?;
+    let net = Network::default_network();
+    let network_manager = NetworkManager::new(&net).await.map_err(|e| e.to_string())?;
 
-    let ipam = Ipam::new(subnet_mask, CrabtainerPaths::base_dir().join("ipam.json"))
-        .map_err(|e| e.to_string())?;
+    let ipam = Ipam::new(&net.subnet.to_string(), net.ipam_path()).map_err(|e| e.to_string())?;
 
     network_manager
-        .init_global_network()
+        .ensure_network()
         .await
         .map_err(|e| e.to_string())?;
 
@@ -665,18 +659,13 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     }
 
     println!("[HOST] Running a container...");
-    let bridge_name = "crabtainer0";
-    let subnet_mask = "172.19.0.0/16";
-    let network_manager =
-        NetworkManager::new(bridge_name.to_string(), Ipv4Addr::new(172, 19, 0, 1), 16)
-            .await
-            .map_err(|e| e.to_string())?;
+    let net = Network::default_network();
+    let network_manager = NetworkManager::new(&net).await.map_err(|e| e.to_string())?;
 
-    let ipam = Ipam::new(subnet_mask, CrabtainerPaths::base_dir().join("ipam.json"))
-        .map_err(|e| e.to_string())?;
+    let ipam = Ipam::new(&net.subnet.to_string(), net.ipam_path()).map_err(|e| e.to_string())?;
 
     network_manager
-        .init_global_network()
+        .ensure_network()
         .await
         .map_err(|e| e.to_string())?;
 
