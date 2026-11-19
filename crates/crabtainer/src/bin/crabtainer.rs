@@ -23,6 +23,7 @@ use crabtainer::engine::runtime::stop::stop_container;
 use crabtainer::engine::runtime::volume::VolumeConfig;
 use crabtainer::engine::support::paths::CrabtainerPaths;
 use getch_rs::Key;
+use rand::RngExt;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
@@ -79,6 +80,10 @@ enum Commands {
         /// Bind mount a volume or host path into the container
         #[arg(short, long, action = clap::ArgAction::Append)]
         volume: Vec<String>,
+
+        /// Attach the container to a network (repeatable, first one is primary)
+        #[arg(short = 'N', long, action = clap::ArgAction::Append, default_values_t = vec!["default".to_string()])]
+        network: Vec<String>,
 
         /// Set maximum memoryt limit specified in MB
         #[arg(short = 'M', long)]
@@ -297,6 +302,7 @@ async fn main() {
             port,
             env,
             volume,
+            network,
         } => {
             let main_path = CrabtainerPaths::runtime_dir();
 
@@ -343,9 +349,10 @@ async fn main() {
                 ports: port,
                 envs: env,
                 volumes: volume,
+                networks: network,
             };
 
-            let container_id = crabtainer::engine::runtime::container::generate_container_id();
+            let container_id = generate_container_id();
 
             // TODO: Handle bad commands (empty or invalid ones)
             if !detach {
@@ -870,7 +877,7 @@ async fn main() {
                     .ensure_network()
                     .await
                     .expect("Failed to create bridge");
-                println!("{}", &net.name);
+                println!("{}", net.name);
             }
         },
     }
@@ -973,6 +980,18 @@ pub async fn handle_exec(
     Ok(())
 }
 
+/// Generates a random 12-character lowercase hex container id.
+///
+/// Six random bytes formatted as hex give a 48-bit identifier, which is the
+/// default container name and directory name under the runtime dir.
+pub fn generate_container_id() -> String {
+    let mut rng = rand::rng();
+
+    let bytes: [u8; 6] = rng.random();
+
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,6 +1003,28 @@ mod tests {
         full.extend_from_slice(args);
         println!("{:?}", full);
         Cli::try_parse_from(full).unwrap().command
+    }
+    #[test]
+    /// `generate_container_id` produces 12 lowercase hex characters.
+    fn generate_container_id_is_12_lowercase_hex_chars() {
+        for _ in 0..100 {
+            let id = generate_container_id();
+            assert_eq!(id.len(), 12);
+            assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    /// Generated ids are unique across many samples.
+    fn generate_container_ids_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            assert!(
+                seen.insert(generate_container_id()),
+                "duplicate container id"
+            );
+        }
+        assert_eq!(seen.len(), 1000);
     }
 
     #[test]
@@ -1000,10 +1041,18 @@ mod tests {
             "1920:1920",
             "-p",
             "2952:2952",
-            "-e FALL=2",
-            "-e HAND=4",
-            "-v koza:/app/",
-            "-v $(pwd)/data:/app/",
+            "-e",
+            "FALL=2",
+            "-e",
+            "HAND=4",
+            "-v",
+            "koza:/app/",
+            "-v",
+            "$(pwd)/data:/app/",
+            "-N",
+            "first",
+            "-N",
+            "second",
             "-C",
             "1.5",
             "-M",
@@ -1025,6 +1074,7 @@ mod tests {
                 port,
                 env,
                 volume,
+                network,
             } => {
                 assert_eq!(layout, "my-layout");
                 assert_eq!(cpu_limit, Some(1.5));
@@ -1036,19 +1086,9 @@ mod tests {
                 assert!(rm);
                 assert_eq!(restart, RestartPolicy::Always);
                 assert_eq!(port, vec!["1920:1920", "2952:2952"]);
-                assert_eq!(
-                    env.iter()
-                        .map(|e| e.strip_prefix(" ").expect("Failed to strip prefix"))
-                        .collect::<Vec<&str>>(),
-                    vec!["FALL=2", "HAND=4"]
-                );
-                assert_eq!(
-                    volume
-                        .iter()
-                        .map(|e| e.strip_prefix(" ").expect("Failed to strip prefix"))
-                        .collect::<Vec<&str>>(),
-                    vec!["koza:/app/", "$(pwd)/data:/app/"]
-                );
+                assert_eq!(env, vec!["FALL=2", "HAND=4"]);
+                assert_eq!(volume, vec!["koza:/app/", "$(pwd)/data:/app/"]);
+                assert_eq!(network, vec!["first", "second"]);
             }
             _ => panic!("expected Run command"),
         }
@@ -1071,6 +1111,7 @@ mod tests {
                 port,
                 env,
                 volume,
+                network,
             } => {
                 assert_eq!(layout, "my-layout");
                 assert_eq!(cpu_limit, None);
@@ -1084,6 +1125,7 @@ mod tests {
                 assert_eq!(port, Vec::<String>::new());
                 assert_eq!(env, Vec::<String>::new());
                 assert_eq!(volume, Vec::<String>::new());
+                assert_eq!(network, vec!["default".to_string()]);
             }
             _ => panic!("expected Run command"),
         }

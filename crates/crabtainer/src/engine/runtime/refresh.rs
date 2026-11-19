@@ -4,7 +4,7 @@
 //! process is gone (including after a host reboot) as exited, frees their
 //! IPAM leases, and unmounts their overlay rootfs.
 
-use crate::engine::runtime::network::Ipam;
+use crate::engine::runtime::network::{Ipam, Network};
 use crate::engine::runtime::options::{ContainerStatus, RuntimeConfig};
 use crate::engine::support::paths::CrabtainerPaths;
 use nix::unistd::Pid;
@@ -117,6 +117,14 @@ pub async fn refresh_container_states() -> Result<RefreshReport, Box<dyn std::er
 
                 let updated_json = serde_json::to_string_pretty(&config)?;
                 std::fs::write(&config_path, &updated_json)?;
+
+                for net_name in &config.networks {
+                    if let Ok(net) = Network::get(net_name)
+                        && let Ok(ipam) = Ipam::new(&net.subnet.to_string(), net.ipam_path())
+                    {
+                        let _ = ipam.release(net_name).await;
+                    }
+                }
 
                 if let Ok(ipam) = Ipam::new(
                     "172.19.0.1/16",

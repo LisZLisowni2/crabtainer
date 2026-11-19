@@ -22,24 +22,11 @@ use nix::unistd::{
     ForkResult, chdir, dup2_stderr, dup2_stdin, dup2_stdout, execve, fork, sethostname, setsid,
 };
 use oci_spec::runtime::Spec;
-use rand::RngExt;
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-
-/// Generates a random 12-character lowercase hex container id.
-///
-/// Six random bytes formatted as hex give a 48-bit identifier, which is the
-/// default container name and directory name under the runtime dir.
-pub fn generate_container_id() -> String {
-    let mut rng = rand::rng();
-
-    let bytes: [u8; 6] = rng.random();
-
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
 
 /// Picks the command to run: explicit CLI arguments win, otherwise the
 /// layout's default arguments are used.
@@ -118,18 +105,28 @@ fn resolve_memory_limit(memory_limit: &Option<f64>, layout_memory_limit: Option<
 pub async fn spawn_detach_container(
     opts: ContainerOptions,
     container_id: String,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), String> {
     println!("[HOST] Spawning container {}...", container_id);
+    let layout_dir = CrabtainerPaths::layout_store_dir().join(&opts.layout_name);
+    if !layout_dir.exists() {
+        return Err(format!(
+            "Layout '{}' doesn't exist! Build it first using 'crabtainer build'.",
+            opts.layout_name
+        ));
+    }
 
-    let net = Network::default_network();
-    let network_manager = NetworkManager::new(&net).await.map_err(|e| e.to_string())?;
+    let nets = Network::resolve_all(&opts.networks)?;
 
+    let mut managers: Vec<NetworkManager> = Vec::new();
+    for n in &nets {
+        let m = NetworkManager::new(n).await.map_err(|e| e.to_string())?;
+        m.ensure_network().await.map_err(|e| e.to_string())?;
+        managers.push(m);
+    }
+
+    let net = &nets[0];
+    let network_manager = managers.remove(0);
     let ipam = Ipam::new(&net.subnet.to_string(), net.ipam_path()).map_err(|e| e.to_string())?;
-
-    network_manager
-        .ensure_network()
-        .await
-        .map_err(|e| e.to_string())?;
 
     let assigned_ip = ipam
         .allocate(&container_id)
@@ -137,7 +134,7 @@ pub async fn spawn_detach_container(
         .map_err(|e| e.to_string())?;
 
     let runtime_path = CrabtainerPaths::runtime_dir().join(&container_id);
-    fs::create_dir_all(&runtime_path)?;
+    fs::create_dir_all(&runtime_path).map_err(|e| e.to_string())?;
 
     tokio::task::spawn_blocking(move || {
         match unsafe { fork() }.expect("[HOST] Failed to fork") {
@@ -145,13 +142,13 @@ pub async fn spawn_detach_container(
                 let pid_file = runtime_path.join("pid");
                 fs::write(pid_file, child.as_raw().to_string().as_bytes()).unwrap();
                 println!("[HOST] PID file written to file. {}", child);
-                return Ok(());
+                return Ok::<(), String>(());
             }
             ForkResult::Child => {
                 setsid().expect("[HOST] Failed to setsid");
 
                 let mut stdout = std::io::stdout();
-                let mut stderr = std::io::stderr();
+                let stderr = std::io::stderr();
                 let stdin = std::io::stdin();
 
                 let saved_stdout = nix::unistd::dup(&stdout).unwrap();
@@ -177,17 +174,6 @@ pub async fn spawn_detach_container(
                 dup2_stderr(&log_fd).expect("[HOST] Failed to dup2 stderr");
 
                 const STACK_SIZE: usize = 5 * 1024 * 1024; // 5 MB
-                let layout_dir = CrabtainerPaths::layout_store_dir().join(&opts.layout_name);
-                if !layout_dir.exists() {
-                    stderr.write_all(format!(
-                        "Layout '{}' doesn't exist! Build it first using 'crabtainer build'.\n",
-                        opts.layout_name
-                    ).as_bytes()).expect("[HOST] Failed to write to error");
-                    return Err(format!(
-                        "Layout '{}' doesn't exist! Build it first using 'crabtainer build'.",
-                        opts.layout_name
-                    ));
-                }
                 let layout_rootfs = layout_dir.join("rootfs");
 
                 let layout_opts: oci_spec::runtime::Spec =
@@ -461,6 +447,7 @@ pub async fn spawn_detach_container(
                     ports: opts.ports.clone(),
                     envs: envs.clone(),
                     volumes: opts.volumes.clone(),
+                    networks: opts.networks.clone(),
                 };
 
                 fs::write(
@@ -625,7 +612,8 @@ pub async fn spawn_detach_container(
 
         Ok(())
     })
-    .await??;
+    .await
+    .map_err(|e| e.to_string())??;
 
     Ok(())
 }
@@ -659,15 +647,18 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     }
 
     println!("[HOST] Running a container...");
-    let net = Network::default_network();
-    let network_manager = NetworkManager::new(&net).await.map_err(|e| e.to_string())?;
+    let nets = Network::resolve_all(&opts.networks)?;
 
+    let mut managers: Vec<NetworkManager> = Vec::new();
+    for n in &nets {
+        let m = NetworkManager::new(n).await.map_err(|e| e.to_string())?;
+        m.ensure_network().await.map_err(|e| e.to_string())?;
+        managers.push(m);
+    }
+
+    let net = &nets[0];
+    let network_manager = managers.remove(0);
     let ipam = Ipam::new(&net.subnet.to_string(), net.ipam_path()).map_err(|e| e.to_string())?;
-
-    network_manager
-        .ensure_network()
-        .await
-        .map_err(|e| e.to_string())?;
 
     let layout_rootfs = layout_dir.join("rootfs");
 
@@ -931,6 +922,7 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         ports: opts.ports.clone(),
         envs: envs.clone(),
         volumes: opts.volumes.clone(),
+        networks: opts.networks.clone(),
     };
 
     fs::write(
@@ -1190,29 +1182,6 @@ fn child_process(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    /// `generate_container_id` produces 12 lowercase hex characters.
-    fn generate_container_id_is_12_lowercase_hex_chars() {
-        for _ in 0..100 {
-            let id = generate_container_id();
-            assert_eq!(id.len(), 12);
-            assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
-        }
-    }
-
-    #[test]
-    /// Generated ids are unique across many samples.
-    fn generate_container_ids_are_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..1000 {
-            assert!(
-                seen.insert(generate_container_id()),
-                "duplicate container id"
-            );
-        }
-        assert_eq!(seen.len(), 1000);
-    }
 
     #[test]
     /// Empty CLI args fall back to the layout args.

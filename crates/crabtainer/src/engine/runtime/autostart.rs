@@ -78,6 +78,7 @@ pub async fn autostart_detached() -> Result<(), Box<dyn std::error::Error>> {
                 ports: config.ports,
                 envs: config.envs,
                 volumes: config.volumes,
+                networks: config.networks,
             };
 
             if let Err(e) = spawn_detach_container(opts, container_id).await {

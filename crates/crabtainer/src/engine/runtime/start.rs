@@ -96,6 +96,7 @@ pub async fn start_container(container_id: String) -> Result<(), Box<dyn std::er
         ports: config.ports,
         envs: config.envs,
         volumes: config.volumes,
+        networks: config.networks,
     };
 
     if config.is_detached {

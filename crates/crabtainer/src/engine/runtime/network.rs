@@ -128,6 +128,36 @@ impl Network {
             subnet,
         })
     }
+
+    pub fn get(name: &str) -> Result<Network, String> {
+        Network::all()
+            .into_iter()
+            .find(|n| n.name == name)
+            .ok_or_else(|| {
+                format!(
+                    "Network '{0}' not found (create it with 'crabtainer network create')",
+                    name
+                )
+            })
+    }
+
+    pub fn resolve_all(names: &[String]) -> Result<Vec<Network>, String> {
+        if names.is_empty() {
+            return Err("Container needs at least one network".to_string());
+        }
+
+        let mut nets: Vec<Network> = Vec::new();
+
+        for name in names {
+            if nets.iter().any(|n| &n.name == name) {
+                return Err(format!("Network '{}' given more than once", name));
+            }
+
+            nets.push(Network::get(name)?);
+        }
+
+        Ok(nets)
+    }
 }
 
 /// Manages bridge networking for the container runtime.
@@ -425,8 +455,8 @@ impl NetworkManager {
             Ipv4Net::new(self.gateway_ip, self.subnet_prefix)?
                 .trunc()
                 .to_string(),
-        )
-        .await?;
+        )?;
+        self.add_isolation_rules()?;
 
         Ok(())
     }
@@ -446,7 +476,7 @@ impl NetworkManager {
     /// # Errors
     ///
     /// Fails if iptables cannot be invoked or a chain/rule cannot be managed.
-    pub async fn add_iptables_rules(
+    pub fn add_iptables_rules(
         &self,
         bridge_name: String,
         subnet_mask: String,
@@ -512,7 +542,7 @@ impl NetworkManager {
     /// # Errors
     ///
     /// Fails if iptables cannot be invoked.
-    pub async fn remove_iptables_rules(
+    pub fn remove_iptables_rules(
         &self,
         bridge_name: &str,
         subnet_mask: &str,
@@ -545,6 +575,22 @@ impl NetworkManager {
         if ipt.exists("filter", "FORWARD", second_forward_rule)? {
             ipt.append("filter", "FORWARD", second_forward_rule)?;
             println!("[IPTABLES] Added forward rule for port forwarding")
+        }
+
+        Ok(())
+    }
+
+    fn add_isolation_rules(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let ipt = iptables::new(false)?;
+
+        let drop_rule = "-i crabtainer+ -o crabtainer+ -j DROP";
+        if !ipt.exists("filter", "CRABTAINER", drop_rule)? {
+            ipt.insert("filter", "CRABTAINER", drop_rule, 1)?;
+        }
+
+        let intra_rule = format!("-i {0} -o {0} -j ACCEPT", self.bridge_name);
+        if !ipt.exists("filter", "CRABTAINER", &intra_rule)? {
+            ipt.insert("filter", "CRABTAINER", &intra_rule, 1)?;
         }
 
         Ok(())
