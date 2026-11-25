@@ -25,7 +25,27 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+use crate::engine::runtime::options::{ContainerStatus, RuntimeConfig};
 use crate::engine::support::paths::CrabtainerPaths;
+
+struct NetworkRules {
+    masquerade: String,
+    forward: String,
+    returning: String,
+    intra: String,
+}
+
+fn network_rules(bridge: &str, subnet: &str) -> NetworkRules {
+    NetworkRules {
+        masquerade: format!("-s {} ! -o {} -j MASQUERADE", subnet, bridge),
+        forward: format!("-s {} -o {} -j ACCEPT", subnet, bridge),
+        returning: format!(
+            "-o {} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            bridge
+        ),
+        intra: format!("-i {0} -o {0} -j ACCEPT", bridge),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Network {
@@ -157,6 +177,21 @@ impl Network {
         }
 
         Ok(nets)
+    }
+
+    pub fn active_users(name: &str) -> Vec<String> {
+        let Ok(dir) = fs::read_dir(CrabtainerPaths::runtime_dir()) else {
+            return vec![];
+        };
+
+        dir.flatten()
+            .filter_map(|e| {
+                let json = fs::read_to_string(e.path().join("config.json")).ok()?;
+                let cfg: RuntimeConfig = serde_json::from_str(&json).ok()?;
+                (cfg.status == ContainerStatus::Active && cfg.networks.iter().any(|n| n == name))
+                    .then_some(cfg.container_name)
+            })
+            .collect()
     }
 }
 
@@ -450,13 +485,13 @@ impl NetworkManager {
         println!("[NETWORK] Set UP bridge: {}", self.bridge_name);
 
         println!("[NETWORK] Setting iptables rules");
-        self.add_iptables_rules(
-            self.bridge_name.clone(),
-            Ipv4Net::new(self.gateway_ip, self.subnet_prefix)?
-                .trunc()
-                .to_string(),
-        )?;
-        self.add_isolation_rules()?;
+        let subnet_mask = Ipv4Net::new(self.gateway_ip, self.subnet_prefix)?
+            .trunc()
+            .to_string();
+        self.add_iptables_rules(&self.bridge_name, &subnet_mask)
+            .await?;
+        self.add_isolation_rules(&self.bridge_name, &subnet_mask)
+            .await?;
 
         Ok(())
     }
@@ -476,40 +511,34 @@ impl NetworkManager {
     /// # Errors
     ///
     /// Fails if iptables cannot be invoked or a chain/rule cannot be managed.
-    pub fn add_iptables_rules(
+    pub async fn add_iptables_rules(
         &self,
-        bridge_name: String,
-        subnet_mask: String,
+        bridge_name: &str,
+        subnet_mask: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ipt = iptables::new(false)?;
+        let rules = network_rules(bridge_name, subnet_mask);
 
         if !ipt.chain_exists("filter", "CRABTAINER")? {
             ipt.new_chain("filter", "CRABTAINER")?;
             println!("[IPTABLES] Created new chain: CRABTAINER");
         }
 
-        let rule = format!("-s {} ! -o {} -j MASQUERADE", subnet_mask, bridge_name);
-
-        if !ipt.exists("nat", "POSTROUTING", rule.as_str())? {
-            ipt.append("nat", "POSTROUTING", rule.as_str())?;
+        if !ipt.exists("nat", "POSTROUTING", &rules.masquerade)? {
+            ipt.append("nat", "POSTROUTING", &rules.masquerade)?;
             println!("[IPTABLES] Added NAT rule: {}", subnet_mask);
         }
 
-        let forward_rule = format!("-s {} ! -o {} -j ACCEPT", subnet_mask, bridge_name);
-        if !ipt.exists("filter", "CRABTAINER", &forward_rule)? {
-            ipt.append("filter", "CRABTAINER", &forward_rule)?;
+        if !ipt.exists("filter", "CRABTAINER", &rules.forward)? {
+            ipt.append("filter", "CRABTAINER", &rules.forward)?;
             println!(
                 "[IPTABLES] Allowed forwarding from {} to {}",
                 subnet_mask, bridge_name
             );
         }
 
-        let return_rule = format!(
-            "-o {} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            bridge_name
-        );
-        if !ipt.exists("filter", "CRABTAINER", &return_rule)? {
-            ipt.append("filter", "CRABTAINER", &return_rule)?;
+        if !ipt.exists("filter", "CRABTAINER", &rules.returning)? {
+            ipt.append("filter", "CRABTAINER", &rules.returning)?;
             println!("[IPTABLES] Added filter rule for {}", bridge_name);
         }
 
@@ -518,12 +547,14 @@ impl NetworkManager {
             println!("[IPTABLES] Appended CRABTAINER chain to FORWARD");
         }
 
+        /*
         let second_forward_rule = "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT";
 
         if !ipt.exists("filter", "FORWARD", second_forward_rule)? {
             ipt.append("filter", "FORWARD", second_forward_rule)?;
             println!("[IPTABLES] Added forward rule for port forwarding")
         }
+        */
 
         Ok(())
     }
@@ -542,55 +573,51 @@ impl NetworkManager {
     /// # Errors
     ///
     /// Fails if iptables cannot be invoked.
-    pub fn remove_iptables_rules(
+    pub async fn remove_iptables_rules(
         &self,
         bridge_name: &str,
         subnet_mask: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ipt = iptables::new(false)?;
-        let rule = format!("-s {} -o {} -j MASQUERADE", subnet_mask, bridge_name);
+        let rules = network_rules(bridge_name, subnet_mask);
 
-        if ipt.exists("nat", "POSTROUTING", &rule)? {
-            ipt.delete("nat", "POSTROUTING", &rule)?;
-            println!("[IPTABLES] Removed MASQUERADE rule.");
+        if ipt.exists("nat", "POSTROUTING", &rules.masquerade)? {
+            ipt.delete("nat", "POSTROUTING", &rules.masquerade)?;
         }
 
-        let forward_rule = format!("-s {} ! -o {} -j FORWARD", subnet_mask, bridge_name);
-        if ipt.exists("filter", "FORWARD", &forward_rule)? {
-            ipt.delete("filter", "FORWARD", &forward_rule)?;
-            println!("[IPTABLES] Removed forwarding for {}", bridge_name);
+        for rule in [&rules.forward, &rules.returning, &rules.intra] {
+            if ipt.exists("filter", "FORWARD", rule)? {
+                ipt.delete("filter", "FORWARD", rule)?;
+            }
         }
 
-        let return_rule = format!(
-            "-o {} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            bridge_name
-        );
-        if ipt.exists("filter", "FORWARD", &return_rule)? {
-            ipt.delete("filter", "FORWARD", &return_rule)?;
-            println!("[IPTABLES] Removed filter rule for {}", bridge_name);
-        }
-
+        /*
         let second_forward_rule = "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT";
 
         if ipt.exists("filter", "FORWARD", second_forward_rule)? {
             ipt.append("filter", "FORWARD", second_forward_rule)?;
             println!("[IPTABLES] Added forward rule for port forwarding")
         }
+        */
 
         Ok(())
     }
 
-    fn add_isolation_rules(&self) -> Result<(), Box<dyn std::error::Error>> {
+    async fn add_isolation_rules(
+        &self,
+        bridge_name: &str,
+        subnet_mask: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let ipt = iptables::new(false)?;
+        let rules = network_rules(bridge_name, subnet_mask);
 
         let drop_rule = "-i crabtainer+ -o crabtainer+ -j DROP";
         if !ipt.exists("filter", "CRABTAINER", drop_rule)? {
             ipt.insert("filter", "CRABTAINER", drop_rule, 1)?;
         }
 
-        let intra_rule = format!("-i {0} -o {0} -j ACCEPT", self.bridge_name);
-        if !ipt.exists("filter", "CRABTAINER", &intra_rule)? {
-            ipt.insert("filter", "CRABTAINER", &intra_rule, 1)?;
+        if !ipt.exists("filter", "CRABTAINER", &rules.intra)? {
+            ipt.insert("filter", "CRABTAINER", &rules.intra, 1)?;
         }
 
         Ok(())
@@ -1010,6 +1037,21 @@ impl NetworkManager {
                 name
             )))
         }
+    }
+
+    pub async fn delete_network(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let subnet = Ipv4Net::new(self.gateway_ip, self.subnet_prefix)?
+            .trunc()
+            .to_string();
+
+        self.remove_iptables_rules(&self.bridge_name, &subnet)
+            .await?;
+
+        if let Ok(idx) = self.get_link_index(&self.bridge_name).await {
+            self.handle.link().del(idx).execute().await?;
+        }
+
+        Ok(())
     }
 }
 

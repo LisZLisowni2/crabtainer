@@ -197,6 +197,9 @@ enum NetworkActions {
 
     /// List all networks
     Ls,
+
+    /// Delete a network
+    Rm { name: String },
 }
 
 /// Subcommands for managing persistent volumes.
@@ -209,7 +212,7 @@ enum VolumeActions {
     /// List all volumes
     Ls,
     /// Remove a specific volume
-    Remove { name: String },
+    Rm { name: String },
     /// Displays a details about volume
     Inspect { name: String },
 }
@@ -522,7 +525,7 @@ async fn main() {
                     }
                 }
             }
-            VolumeActions::Remove { name } => {
+            VolumeActions::Rm { name } => {
                 let path = CrabtainerPaths::volumes_dir().join(&name);
 
                 if std::fs::metadata(&path).is_ok() {
@@ -878,6 +881,45 @@ async fn main() {
                     .await
                     .expect("Failed to create bridge");
                 println!("{}", net.name);
+            }
+            NetworkActions::Rm { name } => {
+                if name == "default" {
+                    eprintln!("[ERROR] The default network cannot be removed");
+                    return;
+                }
+
+                let net = match Network::get(&name) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("[ERROR] {}", e);
+                        return;
+                    }
+                };
+
+                crabtainer::engine::runtime::refresh::refresh_container_states()
+                    .await
+                    .expect("[ERROR] Failed to refresh containers status");
+
+                let users = Network::active_users(&name);
+                if !users.is_empty() {
+                    eprintln!(
+                        "[ERROR] Network '{}' is in use by: {}",
+                        name,
+                        users.join(", ")
+                    );
+                    return;
+                }
+
+                let manager = NetworkManager::new(&net)
+                    .await
+                    .expect("[ERROR] Failed to open rtnetlink");
+                manager
+                    .delete_network()
+                    .await
+                    .expect("[ERROR] Failed to delete network");
+                std::fs::remove_dir_all(net.base_dir())
+                    .expect("[ERROR] Failed to remove network directory");
+                println!("{}", name);
             }
         },
     }
