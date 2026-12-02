@@ -13,11 +13,13 @@
 //! - [`stop`] - stop the active container
 //! - [`options`] - specifications for container and restart policy
 //! - [`volume`] - volume's config struct
+//! - [`hosts`] - manage hosts file (DNS)
 
 pub mod autostart;
 pub mod cgroups;
 pub mod container;
 pub mod exec;
+pub mod hosts;
 pub mod network;
 pub mod options;
 pub mod refresh;

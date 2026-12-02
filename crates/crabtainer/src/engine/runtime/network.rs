@@ -25,6 +25,208 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+use crate::engine::runtime::options::{ContainerStatus, RuntimeConfig};
+use crate::engine::support::paths::CrabtainerPaths;
+
+struct NetworkRules {
+    masquerade: String,
+    forward: String,
+    returning: String,
+    intra: String,
+}
+
+fn network_rules(bridge: &str, subnet: &str) -> NetworkRules {
+    NetworkRules {
+        masquerade: format!("-s {} ! -o {} -j MASQUERADE", subnet, bridge),
+        forward: format!("-s {} -o {} -j ACCEPT", subnet, bridge),
+        returning: format!(
+            "-o {} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            bridge
+        ),
+        intra: format!("-i {0} -o {0} -j ACCEPT", bridge),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Network {
+    pub name: String,
+    pub bridge_name: String,
+    pub subnet: Ipv4Net,
+}
+
+impl Network {
+    pub fn default_network() -> Self {
+        Self {
+            name: "default".to_string(),
+            bridge_name: "crabtainer0".to_string(),
+            subnet: "172.19.0.0/16".parse().unwrap(),
+        }
+    }
+
+    pub fn base_dir(&self) -> PathBuf {
+        CrabtainerPaths::networks_dir().join(&self.name)
+    }
+
+    pub fn ipam_path(&self) -> PathBuf {
+        self.base_dir().join("ipam.json")
+    }
+
+    pub fn gateway(&self) -> Ipv4Addr {
+        self.subnet.hosts().next().unwrap()
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.subnet.prefix_len()
+    }
+
+    pub fn all() -> Vec<Network> {
+        let store = CrabtainerPaths::networks_dir();
+        let mut nets: Vec<Network> = fs::read_dir(store)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| fs::read_to_string(e.path().join("network.json")).ok())
+            .filter_map(|s| serde_json::from_str(&s).ok())
+            .collect();
+
+        if !nets.iter().any(|n| n.name == "default") {
+            nets.push(Network::default_network());
+        }
+        nets
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let dir = self.base_dir();
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("network.json"),
+            serde_json::to_string_pretty(self)?,
+        )
+    }
+
+    pub fn new_named(
+        name: &str,
+        subnet: Option<&str>,
+        existing: &[Network],
+    ) -> Result<Network, String> {
+        if existing.iter().any(|n| n.name == name) {
+            return Err(format!("Network {} already exists", name));
+        }
+
+        let subnet: Ipv4Net = match subnet {
+            Some(s) => s
+                .parse()
+                .map_err(|_| format!("Invalid subnet: {}", subnet.unwrap()))?,
+            None => (20..=31u8)
+                .map(|b| Ipv4Net::new(Ipv4Addr::new(172, b, 0, 0), 16).unwrap())
+                .find(|c| {
+                    !existing
+                        .iter()
+                        .any(|n| n.subnet.contains(c) || c.contains(&n.subnet))
+                })
+                .ok_or("No free subnet left")?,
+        };
+
+        if existing
+            .iter()
+            .any(|n| n.subnet.contains(&subnet) || subnet.contains(&n.subnet))
+        {
+            return Err(format!(
+                "Subnet {} overlaps with an existing network",
+                subnet
+            ));
+        }
+
+        let bridge_name = (0..)
+            .map(|i| format!("crabtainer{}", i))
+            .find(|b| !existing.iter().any(|n| &n.bridge_name == b))
+            .unwrap();
+
+        Ok(Network {
+            name: name.into(),
+            bridge_name,
+            subnet,
+        })
+    }
+
+    pub fn get(name: &str) -> Result<Network, String> {
+        Network::all()
+            .into_iter()
+            .find(|n| n.name == name)
+            .ok_or_else(|| {
+                format!(
+                    "Network '{0}' not found (create it with 'crabtainer network create')",
+                    name
+                )
+            })
+    }
+
+    pub fn resolve_all(names: &[String]) -> Result<Vec<Network>, String> {
+        if names.is_empty() {
+            return Err("Container needs at least one network".to_string());
+        }
+
+        let mut nets: Vec<Network> = Vec::new();
+
+        for name in names {
+            if nets.iter().any(|n| &n.name == name) {
+                return Err(format!("Network '{}' given more than once", name));
+            }
+
+            nets.push(Network::get(name)?);
+        }
+
+        Ok(nets)
+    }
+
+    pub fn active_users(name: &str) -> Vec<String> {
+        let Ok(dir) = fs::read_dir(CrabtainerPaths::runtime_dir()) else {
+            return vec![];
+        };
+
+        dir.flatten()
+            .filter_map(|e| {
+                let json = fs::read_to_string(e.path().join("config.json")).ok()?;
+                let cfg: RuntimeConfig = serde_json::from_str(&json).ok()?;
+                (cfg.status == ContainerStatus::Active && cfg.networks.iter().any(|n| n == name))
+                    .then_some(cfg.container_name)
+            })
+            .collect()
+    }
+
+    pub async fn allocate_ips(nets: &[Network], id: &String) -> Result<Vec<Ipv4Addr>, String> {
+        let mut ips = Vec::new();
+
+        for n in nets {
+            let res = async {
+                let ipam =
+                    Ipam::new(&n.subnet.to_string(), n.ipam_path()).map_err(|e| e.to_string())?;
+                ipam.allocate(id).await.map_err(|e| e.to_string())
+            }
+            .await;
+
+            match res {
+                Ok(ip) => ips.push(ip),
+                Err(e) => {
+                    Network::release_ips(&nets[..ips.len()], id).await;
+                    return Err(format!("Network '{}': {}", n.name, e));
+                }
+            }
+        }
+        Ok(ips)
+    }
+
+    pub async fn release_ips(nets: &[Network], id: &String) {
+        for n in nets {
+            if let Ok(ipam) = Ipam::new(&n.subnet.to_string(), n.ipam_path())
+                && let Err(e) = ipam.release(id).await
+            {
+                eprintln!("[WARN] Failed to release IP in '{}': {}", n.name, e);
+            }
+        }
+    }
+}
+
 /// Manages bridge networking for the container runtime.
 ///
 /// Owns an rtnetlink [`Handle`] plus the identity of the shared bridge
@@ -255,19 +457,15 @@ impl NetworkManager {
     /// # Errors
     ///
     /// Fails when a netlink connection cannot be established.
-    pub async fn new(
-        bridge_name: String,
-        gateway_ip: Ipv4Addr,
-        subnet_prefix: u8,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn new(net: &Network) -> Result<Self, Box<dyn std::error::Error>> {
         let (connection, handle, _) = new_connection()?;
         tokio::spawn(connection);
 
         Ok(Self {
             handle,
-            bridge_name,
-            gateway_ip,
-            subnet_prefix,
+            bridge_name: net.bridge_name.clone(),
+            gateway_ip: net.subnet.hosts().next().unwrap(),
+            subnet_prefix: net.subnet.prefix_len(),
         })
     }
 
@@ -279,13 +477,11 @@ impl NetworkManager {
     /// # Errors
     ///
     /// Fails if any netlink operation or iptables call fails.
-    pub async fn init_global_network(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn ensure_network(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.get_link_index(self.bridge_name.as_str()).await.is_ok() {
-            println!("[NETWORK WARN] Global network currently initialized. Skipping");
             return Ok(());
         }
 
-        println!("[NETWORK] Creating new global network");
         self.handle
             .link()
             .add(LinkBridge::new(self.bridge_name.as_str()).build())
@@ -321,11 +517,13 @@ impl NetworkManager {
         println!("[NETWORK] Set UP bridge: {}", self.bridge_name);
 
         println!("[NETWORK] Setting iptables rules");
-        self.add_iptables_rules(
-            self.bridge_name.as_str(),
-            format!("172.19.0.0/{}", self.subnet_prefix).as_str(),
-        )
-        .await?;
+        let subnet_mask = Ipv4Net::new(self.gateway_ip, self.subnet_prefix)?
+            .trunc()
+            .to_string();
+        self.add_iptables_rules(&self.bridge_name, &subnet_mask)
+            .await?;
+        self.add_isolation_rules(&self.bridge_name, &subnet_mask)
+            .await?;
 
         Ok(())
     }
@@ -351,34 +549,28 @@ impl NetworkManager {
         subnet_mask: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ipt = iptables::new(false)?;
+        let rules = network_rules(bridge_name, subnet_mask);
 
         if !ipt.chain_exists("filter", "CRABTAINER")? {
             ipt.new_chain("filter", "CRABTAINER")?;
             println!("[IPTABLES] Created new chain: CRABTAINER");
         }
 
-        let rule = format!("-s {} ! -o {} -j MASQUERADE", subnet_mask, bridge_name);
-
-        if !ipt.exists("nat", "POSTROUTING", rule.as_str())? {
-            ipt.append("nat", "POSTROUTING", rule.as_str())?;
+        if !ipt.exists("nat", "POSTROUTING", &rules.masquerade)? {
+            ipt.append("nat", "POSTROUTING", &rules.masquerade)?;
             println!("[IPTABLES] Added NAT rule: {}", subnet_mask);
         }
 
-        let forward_rule = format!("-s {} ! -o {} -j ACCEPT", subnet_mask, bridge_name);
-        if !ipt.exists("filter", "CRABTAINER", &forward_rule)? {
-            ipt.append("filter", "CRABTAINER", &forward_rule)?;
+        if !ipt.exists("filter", "CRABTAINER", &rules.forward)? {
+            ipt.append("filter", "CRABTAINER", &rules.forward)?;
             println!(
                 "[IPTABLES] Allowed forwarding from {} to {}",
                 subnet_mask, bridge_name
             );
         }
 
-        let return_rule = format!(
-            "-o {} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            bridge_name
-        );
-        if !ipt.exists("filter", "CRABTAINER", &return_rule)? {
-            ipt.append("filter", "CRABTAINER", &return_rule)?;
+        if !ipt.exists("filter", "CRABTAINER", &rules.returning)? {
+            ipt.append("filter", "CRABTAINER", &rules.returning)?;
             println!("[IPTABLES] Added filter rule for {}", bridge_name);
         }
 
@@ -387,12 +579,14 @@ impl NetworkManager {
             println!("[IPTABLES] Appended CRABTAINER chain to FORWARD");
         }
 
+        /*
         let second_forward_rule = "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT";
 
         if !ipt.exists("filter", "FORWARD", second_forward_rule)? {
             ipt.append("filter", "FORWARD", second_forward_rule)?;
             println!("[IPTABLES] Added forward rule for port forwarding")
         }
+        */
 
         Ok(())
     }
@@ -417,33 +611,45 @@ impl NetworkManager {
         subnet_mask: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ipt = iptables::new(false)?;
-        let rule = format!("-s {} -o {} -j MASQUERADE", subnet_mask, bridge_name);
+        let rules = network_rules(bridge_name, subnet_mask);
 
-        if ipt.exists("nat", "POSTROUTING", &rule)? {
-            ipt.delete("nat", "POSTROUTING", &rule)?;
-            println!("[IPTABLES] Removed MASQUERADE rule.");
+        if ipt.exists("nat", "POSTROUTING", &rules.masquerade)? {
+            ipt.delete("nat", "POSTROUTING", &rules.masquerade)?;
         }
 
-        let forward_rule = format!("-s {} ! -o {} -j FORWARD", subnet_mask, bridge_name);
-        if ipt.exists("filter", "FORWARD", &forward_rule)? {
-            ipt.delete("filter", "FORWARD", &forward_rule)?;
-            println!("[IPTABLES] Removed forwarding for {}", bridge_name);
+        for rule in [&rules.forward, &rules.returning, &rules.intra] {
+            if ipt.exists("filter", "FORWARD", rule)? {
+                ipt.delete("filter", "FORWARD", rule)?;
+            }
         }
 
-        let return_rule = format!(
-            "-o {} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            bridge_name
-        );
-        if ipt.exists("filter", "FORWARD", &return_rule)? {
-            ipt.delete("filter", "FORWARD", &return_rule)?;
-            println!("[IPTABLES] Removed filter rule for {}", bridge_name);
-        }
-
+        /*
         let second_forward_rule = "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT";
 
         if ipt.exists("filter", "FORWARD", second_forward_rule)? {
             ipt.append("filter", "FORWARD", second_forward_rule)?;
             println!("[IPTABLES] Added forward rule for port forwarding")
+        }
+        */
+
+        Ok(())
+    }
+
+    async fn add_isolation_rules(
+        &self,
+        bridge_name: &str,
+        subnet_mask: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ipt = iptables::new(false)?;
+        let rules = network_rules(bridge_name, subnet_mask);
+
+        let drop_rule = "-i crabtainer+ -o crabtainer+ -j DROP";
+        if !ipt.exists("filter", "CRABTAINER", drop_rule)? {
+            ipt.insert("filter", "CRABTAINER", drop_rule, 1)?;
+        }
+
+        if !ipt.exists("filter", "CRABTAINER", &rules.intra)? {
+            ipt.insert("filter", "CRABTAINER", &rules.intra, 1)?;
         }
 
         Ok(())
@@ -462,6 +668,7 @@ impl NetworkManager {
         container_pid: i32,
         ip: Ipv4Addr,
         handle: Handle,
+        index: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let temp_network_manager = Self {
             gateway_ip: self.gateway_ip,
@@ -471,7 +678,7 @@ impl NetworkManager {
         };
 
         if let Err(e) = temp_network_manager
-            .attach_container(container_id, container_pid, ip)
+            .attach_container(container_id, container_pid, ip, index)
             .await
         {
             eprintln!("[NETWORK] Failed to attach container to IP address: {}", e);
@@ -692,14 +899,15 @@ impl NetworkManager {
         container_id: &str,
         container_pid: i32,
         ip: Ipv4Addr,
+        index: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if fs::metadata(format!("/proc/{}/ns/net", container_pid)).is_err() {
             return Ok(());
         }
 
         let short_id = &container_id[..6.min(container_id.len())];
-        let veth_host = format!("veth_{}", short_id);
-        let veth_cont = format!("vethc_{}", short_id);
+        let veth_host = format!("veth_{}_{}", short_id, index);
+        let veth_cont = format!("vethc_{}_{}", short_id, index);
 
         println!(
             "[NETWORK] Creating new pair link for container {}: {} <-> {}",
@@ -752,6 +960,7 @@ impl NetworkManager {
 
         let gateway_ip = self.gateway_ip;
         let subnet_prefix = self.subnet_prefix;
+        let is_primary = index == 0;
 
         tokio::task::spawn_blocking(
             move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -825,6 +1034,18 @@ impl NetworkManager {
                                         .await?;
                                 }
 
+                                if is_primary {
+                                    handle
+                                        .route()
+                                        .add(
+                                            RouteMessageBuilder::<Ipv4Addr>::default()
+                                                .gateway(gateway_ip)
+                                                .build(),
+                                        )
+                                        .execute()
+                                        .await?;
+                                }
+
                                 Ok(())
                             }
                             .await;
@@ -863,6 +1084,21 @@ impl NetworkManager {
                 name
             )))
         }
+    }
+
+    pub async fn delete_network(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let subnet = Ipv4Net::new(self.gateway_ip, self.subnet_prefix)?
+            .trunc()
+            .to_string();
+
+        self.remove_iptables_rules(&self.bridge_name, &subnet)
+            .await?;
+
+        if let Ok(idx) = self.get_link_index(&self.bridge_name).await {
+            self.handle.link().del(idx).execute().await?;
+        }
+
+        Ok(())
     }
 }
 

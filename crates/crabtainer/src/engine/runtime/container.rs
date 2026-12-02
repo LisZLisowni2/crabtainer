@@ -8,7 +8,8 @@
 //! ([`spawn_detach_container`]) execution live here.
 
 use crate::engine::runtime::cgroups::{attach_process_to_cgroup, setup_cgroups};
-use crate::engine::runtime::network::{Ipam, NetworkManager};
+use crate::engine::runtime::hosts;
+use crate::engine::runtime::network::{Network, NetworkManager};
 use crate::engine::runtime::options::{ContainerOptions, ContainerStatus};
 use crate::engine::runtime::refresh::save_boot_id;
 use crate::engine::runtime::volume::VolumeConfig;
@@ -22,25 +23,11 @@ use nix::unistd::{
     ForkResult, chdir, dup2_stderr, dup2_stdin, dup2_stdout, execve, fork, sethostname, setsid,
 };
 use oci_spec::runtime::Spec;
-use rand::RngExt;
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
-use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-
-/// Generates a random 12-character lowercase hex container id.
-///
-/// Six random bytes formatted as hex give a 48-bit identifier, which is the
-/// default container name and directory name under the runtime dir.
-pub fn generate_container_id() -> String {
-    let mut rng = rand::rng();
-
-    let bytes: [u8; 6] = rng.random();
-
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
 
 /// Picks the command to run: explicit CLI arguments win, otherwise the
 /// layout's default arguments are used.
@@ -119,31 +106,36 @@ fn resolve_memory_limit(memory_limit: &Option<f64>, layout_memory_limit: Option<
 pub async fn spawn_detach_container(
     opts: ContainerOptions,
     container_id: String,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), String> {
     println!("[HOST] Spawning container {}...", container_id);
+    let layout_dir = CrabtainerPaths::layout_store_dir().join(&opts.layout_name);
+    if !layout_dir.exists() {
+        return Err(format!(
+            "Layout '{}' doesn't exist! Build it first using 'crabtainer build'.",
+            opts.layout_name
+        ));
+    }
 
-    let bridge_name = "crabtainer0";
-    let subnet_mask = "172.19.0.1/16";
-    let network_manager =
-        NetworkManager::new(bridge_name.to_string(), Ipv4Addr::new(172, 19, 0, 1), 16)
-            .await
-            .map_err(|e| e.to_string())?;
+    let nets = Network::resolve_all(&opts.networks)?;
 
-    let ipam = Ipam::new(subnet_mask, CrabtainerPaths::base_dir().join("ipam.json"))
-        .map_err(|e| e.to_string())?;
+    let mut managers: Vec<NetworkManager> = Vec::new();
+    for n in &nets {
+        let m = NetworkManager::new(n).await.map_err(|e| e.to_string())?;
+        m.ensure_network().await.map_err(|e| e.to_string())?;
+        managers.push(m);
+    }
 
-    network_manager
-        .init_global_network()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let assigned_ip = ipam
-        .allocate(&container_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let ips = Network::allocate_ips(&nets, &container_id).await?;
+    let assigned_ip = ips[0];
 
     let runtime_path = CrabtainerPaths::runtime_dir().join(&container_id);
-    fs::create_dir_all(&runtime_path)?;
+    fs::create_dir_all(&runtime_path).map_err(|e| e.to_string())?;
+    let hosts_name = opts
+        .container_name
+        .clone()
+        .unwrap_or_else(|| container_id.to_string());
+    hosts::write_hosts(&runtime_path, &hosts_name, assigned_ip, &opts.networks)
+        .map_err(|e| e.to_string())?;
 
     tokio::task::spawn_blocking(move || {
         match unsafe { fork() }.expect("[HOST] Failed to fork") {
@@ -151,13 +143,13 @@ pub async fn spawn_detach_container(
                 let pid_file = runtime_path.join("pid");
                 fs::write(pid_file, child.as_raw().to_string().as_bytes()).unwrap();
                 println!("[HOST] PID file written to file. {}", child);
-                return Ok(());
+                return Ok::<(), String>(());
             }
             ForkResult::Child => {
                 setsid().expect("[HOST] Failed to setsid");
 
                 let mut stdout = std::io::stdout();
-                let mut stderr = std::io::stderr();
+                let stderr = std::io::stderr();
                 let stdin = std::io::stdin();
 
                 let saved_stdout = nix::unistd::dup(&stdout).unwrap();
@@ -183,17 +175,6 @@ pub async fn spawn_detach_container(
                 dup2_stderr(&log_fd).expect("[HOST] Failed to dup2 stderr");
 
                 const STACK_SIZE: usize = 5 * 1024 * 1024; // 5 MB
-                let layout_dir = CrabtainerPaths::layout_store_dir().join(&opts.layout_name);
-                if !layout_dir.exists() {
-                    stderr.write_all(format!(
-                        "Layout '{}' doesn't exist! Build it first using 'crabtainer build'.\n",
-                        opts.layout_name
-                    ).as_bytes()).expect("[HOST] Failed to write to error");
-                    return Err(format!(
-                        "Layout '{}' doesn't exist! Build it first using 'crabtainer build'.",
-                        opts.layout_name
-                    ));
-                }
                 let layout_rootfs = layout_dir.join("rootfs");
 
                 let layout_opts: oci_spec::runtime::Spec =
@@ -294,7 +275,7 @@ pub async fn spawn_detach_container(
                     MsFlags::empty(),
                     None::<&str>,
                 )
-                .expect("Failed to mount /proc to container");
+                .expect("Failed to mount /sys to container");
 
                 mount(
                     Some("/dev"),
@@ -303,7 +284,7 @@ pub async fn spawn_detach_container(
                     MsFlags::MS_BIND,
                     None::<&str>,
                 )
-                .expect("Failed to mount /proc to container");
+                .expect("Failed to mount /dev to container");
 
                 // Volumes & bind mounts
                 let container_init_path = merged_rootfs.join("dev/.crabtainer_init");
@@ -327,6 +308,9 @@ pub async fn spawn_detach_container(
                     None::<&str>,
                 )
                 .expect("[ERROR] Failed to mount init program");
+
+                hosts::bind_hosts(&merged_rootfs, &container_workdir.join("hosts"))
+                    .expect("[ERROR] Failed to mount hosts file");
 
                 for vol in opts.volumes.iter() {
                     let splited: Vec<&str> = vol.split(':').collect();
@@ -467,6 +451,12 @@ pub async fn spawn_detach_container(
                     ports: opts.ports.clone(),
                     envs: envs.clone(),
                     volumes: opts.volumes.clone(),
+                    networks: opts.networks.clone(),
+                    network_ips: nets
+                        .iter()
+                        .map(|n| n.name.clone())
+                        .zip(ips.iter().copied())
+                        .collect(),
                 };
 
                 fs::write(
@@ -485,11 +475,11 @@ pub async fn spawn_detach_container(
                     .expect("[ERROR] Failed to create tokio runtime");
 
                 rt.block_on(async {
-                    let ports = network_manager
+                    let ports = managers[0]
                         .handle_ports(opts.ports.clone())
                         .await
                         .expect("Failed to handle ports");
-                    network_manager
+                    managers[0]
                         .add_port_forwarding(ports, assigned_ip)
                         .await
                         .expect("Failed to enable portforwarding");
@@ -497,20 +487,25 @@ pub async fn spawn_detach_container(
                     let (conn, handle, _) = rtnetlink::new_connection().unwrap();
                     let conn_handle = tokio::spawn(conn);
 
-                    let setup_res = network_manager
-                        .attach_container_with_custom_handle(
-                            container_id.as_str(),
-                            child_pid.as_raw(),
-                            assigned_ip,
-                            handle,
-                        )
-                        .await;
+                    for (i, (m, ip)) in managers.iter().zip(&ips).enumerate() {
+                        let handle_clone = handle.clone();
+
+                        let setup_res = m
+                            .attach_container_with_custom_handle(
+                                container_id.as_str(),
+                                child_pid.as_raw(),
+                                *ip,
+                                handle_clone,
+                                i,
+                            )
+                            .await;
+
+                        if let Err(e) = setup_res {
+                            eprintln!("[WARN] Failed to attach container: {}", e);
+                        }
+                    }
 
                     conn_handle.abort();
-
-                    if let Err(e) = setup_res {
-                        eprintln!("[WARN] Failed to attach container: {}", e);
-                    }
                 });
 
                 let container_workdir_clone = container_workdir.clone();
@@ -537,11 +532,11 @@ pub async fn spawn_detach_container(
                         Err(e) => Err(format!("[ERROR] Error waiting for child process: {:?}", e)),
                     };
 
-                    let ports = network_manager
+                    let ports = managers[0]
                         .handle_ports(opts.ports)
                         .await
                         .expect("Failed to handle ports");
-                    network_manager
+                    managers[0]
                         .remove_port_forwarding(ports, assigned_ip)
                         .await
                         .expect("Failed to enable portforwarding");
@@ -574,15 +569,7 @@ pub async fn spawn_detach_container(
                     .await
                     .unwrap();
 
-                    match ipam.release(&container_id).await {
-                        Ok(released_ip) => {
-                            println!(
-                                "[INFO] Released ip for container {}: {}",
-                                container_id, released_ip
-                            );
-                        }
-                        Err(e) => eprintln!("[WARN] Failed to release IP of container: {}", e),
-                    }
+                    Network::release_ips(&nets, &container_id).await;
 
                     if let Ok(code) = exit_status {
                         if code != 0 && code != 143 {
@@ -631,7 +618,8 @@ pub async fn spawn_detach_container(
 
         Ok(())
     })
-    .await??;
+    .await
+    .map_err(|e| e.to_string())??;
 
     Ok(())
 }
@@ -665,20 +653,17 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     }
 
     println!("[HOST] Running a container...");
-    let bridge_name = "crabtainer0";
-    let subnet_mask = "172.19.0.0/16";
-    let network_manager =
-        NetworkManager::new(bridge_name.to_string(), Ipv4Addr::new(172, 19, 0, 1), 16)
-            .await
-            .map_err(|e| e.to_string())?;
+    let nets = Network::resolve_all(&opts.networks)?;
 
-    let ipam = Ipam::new(subnet_mask, CrabtainerPaths::base_dir().join("ipam.json"))
-        .map_err(|e| e.to_string())?;
+    let mut managers: Vec<NetworkManager> = Vec::new();
+    for n in &nets {
+        let m = NetworkManager::new(n).await.map_err(|e| e.to_string())?;
+        m.ensure_network().await.map_err(|e| e.to_string())?;
+        managers.push(m);
+    }
 
-    network_manager
-        .init_global_network()
-        .await
-        .map_err(|e| e.to_string())?;
+    let ips = Network::allocate_ips(&nets, &container_id).await?;
+    let assigned_ip = ips[0];
 
     let layout_rootfs = layout_dir.join("rootfs");
 
@@ -724,26 +709,30 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     let mut envs = envs_from_config.clone();
     envs.extend(opts.envs);
 
-    let assigned_ip = ipam
-        .allocate(&container_id)
-        .await
-        .map_err(|e| e.to_string())?;
-
     println!(
         "[IPAM] Assigned IP for container {}: {}",
         container_id, assigned_ip
     );
 
-    let ports = network_manager
+    let ports = managers[0]
         .handle_ports(opts.ports.clone())
         .await
         .expect("Failed to handle ports");
-    network_manager
+    managers[0]
         .add_port_forwarding(ports, assigned_ip)
         .await
         .expect("Failed to create port forwarding");
 
     let container_workdir = CrabtainerPaths::runtime_dir().join(&container_id);
+    fs::create_dir_all(&container_workdir)
+        .map_err(|e| format!("Container workdir failed to create: {}", e))?;
+
+    let hosts_name = opts
+        .container_name
+        .clone()
+        .unwrap_or_else(|| container_id.to_string());
+    hosts::write_hosts(&container_workdir, &hosts_name, assigned_ip, &opts.networks)
+        .map_err(|e| e.to_string())?;
 
     let upper_dir = container_workdir.join("upper");
     let work_dir = container_workdir.join("work");
@@ -788,7 +777,7 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         MsFlags::empty(),
         None::<&str>,
     )
-    .expect("Failed to mount /proc to container");
+    .expect("Failed to mount /sys to container");
 
     mount(
         Some("/dev"),
@@ -797,7 +786,7 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         MsFlags::MS_BIND,
         None::<&str>,
     )
-    .expect("Failed to mount /proc to container");
+    .expect("Failed to mount /dev to container");
 
     // Volumes & bind mounts
     let container_init_path = merged_rootfs.join("dev/.crabtainer_init");
@@ -821,6 +810,9 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         None::<&str>,
     )
     .expect("[ERROR] Failed to mount init program");
+
+    hosts::bind_hosts(&merged_rootfs, &container_workdir.join("hosts"))
+        .expect("[ERROR] Failed to mount hosts file");
 
     for vol in opts.volumes.iter() {
         let splited: Vec<&str> = vol.split(':').collect();
@@ -942,6 +934,12 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         ports: opts.ports.clone(),
         envs: envs.clone(),
         volumes: opts.volumes.clone(),
+        networks: opts.networks.clone(),
+        network_ips: nets
+            .iter()
+            .map(|n| n.name.clone())
+            .zip(ips.iter().copied())
+            .collect(),
     };
 
     fs::write(
@@ -952,12 +950,10 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     )
     .unwrap();
 
-    if let Err(e) = network_manager
-        .attach_container(container_id.as_str(), child_pid.as_raw(), assigned_ip)
-        .await
-        .map_err(|e| e.to_string())
-    {
-        eprintln!("[WARN] Failed to attach network: {}", e);
+    for (i, (m, ip)) in managers.iter().zip(&ips).enumerate() {
+        m.attach_container(container_id.as_str(), child_pid.as_raw(), *ip, i)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     std::thread::spawn(move || {
@@ -1006,24 +1002,16 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         .await
         .map_err(|e| format!("[ERROR] Error waiting for child process: {}", e))??;
 
-    let ports2 = network_manager
+    let ports2 = managers[0]
         .handle_ports(opts.ports.clone())
         .await
         .expect("Failed to handle ports");
-    network_manager
+    managers[0]
         .remove_port_forwarding(ports2, assigned_ip)
         .await
         .expect("Failed to remove port forwarding");
 
-    let released_ip = ipam
-        .release(&container_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    println!(
-        "[IPAM] Released IP for container {}: {}",
-        container_id, released_ip
-    );
-
+    Network::release_ips(&nets, &container_id).await;
     if let Err(e) = fs::remove_dir(&cgroup_dir) {
         eprintln!("[WARN] Error during cgroup deletion: {}", e);
     }
@@ -1201,29 +1189,6 @@ fn child_process(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    /// `generate_container_id` produces 12 lowercase hex characters.
-    fn generate_container_id_is_12_lowercase_hex_chars() {
-        for _ in 0..100 {
-            let id = generate_container_id();
-            assert_eq!(id.len(), 12);
-            assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
-        }
-    }
-
-    #[test]
-    /// Generated ids are unique across many samples.
-    fn generate_container_ids_are_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..1000 {
-            assert!(
-                seen.insert(generate_container_id()),
-                "duplicate container id"
-            );
-        }
-        assert_eq!(seen.len(), 1000);
-    }
 
     #[test]
     /// Empty CLI args fall back to the layout args.

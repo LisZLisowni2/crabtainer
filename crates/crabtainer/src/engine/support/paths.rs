@@ -44,6 +44,11 @@ impl CrabtainerPaths {
         Self::base_dir().join("volumes")
     }
 
+    /// Directory where networks lives (`<base>/networks`)
+    pub fn networks_dir() -> PathBuf {
+        Self::base_dir().join("networks")
+    }
+
     /// Creates the `images`, `containers`, `layouts`, and `volumes`
     /// directories under the base dir, if they do not exist yet.
     ///
@@ -57,6 +62,7 @@ impl CrabtainerPaths {
             Self::runtime_dir(),
             Self::layout_store_dir(),
             Self::volumes_dir(),
+            Self::networks_dir(),
         ];
 
         for dir in &dirs {

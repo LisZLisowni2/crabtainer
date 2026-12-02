@@ -7,6 +7,7 @@
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
@@ -33,6 +34,8 @@ pub struct ContainerOptions {
     pub envs: Vec<String>,
     /// Volumes or host paths to bind-mount into the container.
     pub volumes: Vec<String>,
+    /// Networks the container should join (first one is the primary)
+    pub networks: Vec<String>,
 }
 
 /// Resolved runtime configuration passed to the cgroup setup after defaults
@@ -114,6 +117,16 @@ pub struct RuntimeConfig {
     pub envs: Vec<String>,
     /// Volumes or host paths bind-mounted into the container.
     pub volumes: Vec<String>,
+    /// Networks the container is attached to (first one is the primary).
+    #[serde(default = "default_networks")]
+    pub networks: Vec<String>,
+
+    #[serde(default)]
+    pub network_ips: HashMap<String, Ipv4Addr>,
+}
+
+fn default_networks() -> Vec<String> {
+    vec!["default".to_string()]
 }
 
 /// Policy deciding whether a container is restarted after it exits or the

@@ -15,6 +15,7 @@ use crabtainer::engine::build::builder::build_layout;
 use crabtainer::engine::build::publish::publish_layout;
 use crabtainer::engine::runtime::container::{run_container, spawn_detach_container};
 use crabtainer::engine::runtime::exec::ExecOptions;
+use crabtainer::engine::runtime::network::{Network, NetworkManager};
 use crabtainer::engine::runtime::options::{
     ContainerOptions, ContainerStatus, RestartPolicy, RuntimeConfig,
 };
@@ -22,6 +23,7 @@ use crabtainer::engine::runtime::stop::stop_container;
 use crabtainer::engine::runtime::volume::VolumeConfig;
 use crabtainer::engine::support::paths::CrabtainerPaths;
 use getch_rs::Key;
+use rand::RngExt;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
@@ -78,6 +80,10 @@ enum Commands {
         /// Bind mount a volume or host path into the container
         #[arg(short, long, action = clap::ArgAction::Append)]
         volume: Vec<String>,
+
+        /// Attach the container to a network (repeatable, first one is primary)
+        #[arg(long, action = clap::ArgAction::Append, default_values_t = vec!["default".to_string()])]
+        network: Vec<String>,
 
         /// Set maximum memoryt limit specified in MB
         #[arg(short = 'M', long)]
@@ -173,6 +179,27 @@ enum Commands {
         #[command(subcommand)]
         action: VolumeActions,
     },
+
+    Network {
+        #[command(subcommand)]
+        action: NetworkActions,
+    },
+}
+
+#[derive(Subcommand)]
+enum NetworkActions {
+    /// Create a new network
+    Create {
+        name: String,
+        #[arg(long)]
+        subnet: Option<String>,
+    },
+
+    /// List all networks
+    Ls,
+
+    /// Delete a network
+    Rm { name: String },
 }
 
 /// Subcommands for managing persistent volumes.
@@ -185,7 +212,7 @@ enum VolumeActions {
     /// List all volumes
     Ls,
     /// Remove a specific volume
-    Remove { name: String },
+    Rm { name: String },
     /// Displays a details about volume
     Inspect { name: String },
 }
@@ -278,6 +305,7 @@ async fn main() {
             port,
             env,
             volume,
+            network,
         } => {
             let main_path = CrabtainerPaths::runtime_dir();
 
@@ -324,9 +352,10 @@ async fn main() {
                 ports: port,
                 envs: env,
                 volumes: volume,
+                networks: network,
             };
 
-            let container_id = crabtainer::engine::runtime::container::generate_container_id();
+            let container_id = generate_container_id();
 
             // TODO: Handle bad commands (empty or invalid ones)
             if !detach {
@@ -496,7 +525,7 @@ async fn main() {
                     }
                 }
             }
-            VolumeActions::Remove { name } => {
+            VolumeActions::Rm { name } => {
                 let path = CrabtainerPaths::volumes_dir().join(&name);
 
                 if std::fs::metadata(&path).is_ok() {
@@ -800,15 +829,11 @@ async fn main() {
             if let Some(id) = search_id_by_name(name.clone()).await {
                 let path = CrabtainerPaths::runtime_dir().join(id);
 
-                if let Ok(cfg_str) = std::fs::read_to_string(path) {
-                    match serde_json::from_str::<RuntimeConfig>(&cfg_str) {
-                        Ok(cfg) => {
-                            println!("{:?}", cfg);
-                        }
-                        Err(e) => {
-                            eprintln!("[ERROR] Failed to read config: {}", e);
-                        }
-                    }
+                if let Ok(cfg_str) = std::fs::read_to_string(path.join("config.json"))
+                    && let Ok(cfg) = serde_json::from_str::<RuntimeConfig>(&cfg_str)
+                    && let Ok(cfg_pretty) = serde_json::to_string_pretty(&cfg)
+                {
+                    println!("{}", cfg_pretty);
                 }
             } else {
                 eprintln!("[ERROR] Container '{}' not found", name)
@@ -829,6 +854,74 @@ async fn main() {
                 eprintln!("[ERROR] Container '{}' not found", name);
             }
         }
+        Commands::Network { action } => match action {
+            NetworkActions::Ls => {
+                println!("{:<20} {:<15} {:<18}", "NETWORK", "BRIDGE", "SUBNET");
+                for n in Network::all() {
+                    println!("{:<20} {:<15} {:<18}", n.name, n.bridge_name, n.subnet);
+                }
+            }
+            NetworkActions::Create { name, subnet } => {
+                let existing = Network::all();
+
+                let net = match Network::new_named(&name, subnet.as_deref(), &existing) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        println!("{}", e);
+                        return;
+                    }
+                };
+
+                net.save().expect("Failed to save network");
+                let manager = NetworkManager::new(&net)
+                    .await
+                    .expect("Failed to open netlink");
+                manager
+                    .ensure_network()
+                    .await
+                    .expect("Failed to create bridge");
+                println!("{}", net.name);
+            }
+            NetworkActions::Rm { name } => {
+                if name == "default" {
+                    eprintln!("[ERROR] The default network cannot be removed");
+                    return;
+                }
+
+                let net = match Network::get(&name) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("[ERROR] {}", e);
+                        return;
+                    }
+                };
+
+                crabtainer::engine::runtime::refresh::refresh_container_states()
+                    .await
+                    .expect("[ERROR] Failed to refresh containers status");
+
+                let users = Network::active_users(&name);
+                if !users.is_empty() {
+                    eprintln!(
+                        "[ERROR] Network '{}' is in use by: {}",
+                        name,
+                        users.join(", ")
+                    );
+                    return;
+                }
+
+                let manager = NetworkManager::new(&net)
+                    .await
+                    .expect("[ERROR] Failed to open rtnetlink");
+                manager
+                    .delete_network()
+                    .await
+                    .expect("[ERROR] Failed to delete network");
+                std::fs::remove_dir_all(net.base_dir())
+                    .expect("[ERROR] Failed to remove network directory");
+                println!("{}", name);
+            }
+        },
     }
 }
 
@@ -929,6 +1022,18 @@ pub async fn handle_exec(
     Ok(())
 }
 
+/// Generates a random 12-character lowercase hex container id.
+///
+/// Six random bytes formatted as hex give a 48-bit identifier, which is the
+/// default container name and directory name under the runtime dir.
+pub fn generate_container_id() -> String {
+    let mut rng = rand::rng();
+
+    let bytes: [u8; 6] = rng.random();
+
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,6 +1045,28 @@ mod tests {
         full.extend_from_slice(args);
         println!("{:?}", full);
         Cli::try_parse_from(full).unwrap().command
+    }
+    #[test]
+    /// `generate_container_id` produces 12 lowercase hex characters.
+    fn generate_container_id_is_12_lowercase_hex_chars() {
+        for _ in 0..100 {
+            let id = generate_container_id();
+            assert_eq!(id.len(), 12);
+            assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    /// Generated ids are unique across many samples.
+    fn generate_container_ids_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            assert!(
+                seen.insert(generate_container_id()),
+                "duplicate container id"
+            );
+        }
+        assert_eq!(seen.len(), 1000);
     }
 
     #[test]
@@ -956,10 +1083,18 @@ mod tests {
             "1920:1920",
             "-p",
             "2952:2952",
-            "-e FALL=2",
-            "-e HAND=4",
-            "-v koza:/app/",
-            "-v $(pwd)/data:/app/",
+            "-e",
+            "FALL=2",
+            "-e",
+            "HAND=4",
+            "-v",
+            "koza:/app/",
+            "-v",
+            "$(pwd)/data:/app/",
+            "-N",
+            "first",
+            "-N",
+            "second",
             "-C",
             "1.5",
             "-M",
@@ -981,6 +1116,7 @@ mod tests {
                 port,
                 env,
                 volume,
+                network,
             } => {
                 assert_eq!(layout, "my-layout");
                 assert_eq!(cpu_limit, Some(1.5));
@@ -992,19 +1128,9 @@ mod tests {
                 assert!(rm);
                 assert_eq!(restart, RestartPolicy::Always);
                 assert_eq!(port, vec!["1920:1920", "2952:2952"]);
-                assert_eq!(
-                    env.iter()
-                        .map(|e| e.strip_prefix(" ").expect("Failed to strip prefix"))
-                        .collect::<Vec<&str>>(),
-                    vec!["FALL=2", "HAND=4"]
-                );
-                assert_eq!(
-                    volume
-                        .iter()
-                        .map(|e| e.strip_prefix(" ").expect("Failed to strip prefix"))
-                        .collect::<Vec<&str>>(),
-                    vec!["koza:/app/", "$(pwd)/data:/app/"]
-                );
+                assert_eq!(env, vec!["FALL=2", "HAND=4"]);
+                assert_eq!(volume, vec!["koza:/app/", "$(pwd)/data:/app/"]);
+                assert_eq!(network, vec!["first", "second"]);
             }
             _ => panic!("expected Run command"),
         }
@@ -1027,6 +1153,7 @@ mod tests {
                 port,
                 env,
                 volume,
+                network,
             } => {
                 assert_eq!(layout, "my-layout");
                 assert_eq!(cpu_limit, None);
@@ -1040,6 +1167,7 @@ mod tests {
                 assert_eq!(port, Vec::<String>::new());
                 assert_eq!(env, Vec::<String>::new());
                 assert_eq!(volume, Vec::<String>::new());
+                assert_eq!(network, vec!["default".to_string()]);
             }
             _ => panic!("expected Run command"),
         }
