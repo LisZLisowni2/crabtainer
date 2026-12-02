@@ -724,6 +724,8 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         .expect("Failed to create port forwarding");
 
     let container_workdir = CrabtainerPaths::runtime_dir().join(&container_id);
+    fs::create_dir_all(&container_workdir)
+        .map_err(|e| format!("Container workdir failed to create: {}", e))?;
 
     let hosts_name = opts
         .container_name
@@ -800,9 +802,6 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         .open(&container_init_path)
         .expect("[ERROR] Failed to open dev/.crabtainer_init");
 
-    hosts::bind_hosts(&merged_rootfs, &container_workdir.join("hosts"))
-        .expect("[ERROR] Failed to mount hosts file");
-
     mount(
         Some(container_init_localization.to_str().unwrap()),
         &container_init_path,
@@ -811,6 +810,9 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         None::<&str>,
     )
     .expect("[ERROR] Failed to mount init program");
+
+    hosts::bind_hosts(&merged_rootfs, &container_workdir.join("hosts"))
+        .expect("[ERROR] Failed to mount hosts file");
 
     for vol in opts.volumes.iter() {
         let splited: Vec<&str> = vol.split(':').collect();

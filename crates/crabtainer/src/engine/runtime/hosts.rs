@@ -58,6 +58,7 @@ pub fn write_hosts(
     networks: &[String],
 ) -> std::io::Result<PathBuf> {
     let path = container_dir.join("hosts");
+    println!("{}", path.display());
     std::fs::write(&path, render_hosts(name, ip, networks, &read_all_configs()))?;
     Ok(path)
 }
