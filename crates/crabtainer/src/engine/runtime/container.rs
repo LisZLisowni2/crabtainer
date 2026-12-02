@@ -8,6 +8,7 @@
 //! ([`spawn_detach_container`]) execution live here.
 
 use crate::engine::runtime::cgroups::{attach_process_to_cgroup, setup_cgroups};
+use crate::engine::runtime::hosts;
 use crate::engine::runtime::network::{Network, NetworkManager};
 use crate::engine::runtime::options::{ContainerOptions, ContainerStatus};
 use crate::engine::runtime::refresh::save_boot_id;
@@ -129,6 +130,12 @@ pub async fn spawn_detach_container(
 
     let runtime_path = CrabtainerPaths::runtime_dir().join(&container_id);
     fs::create_dir_all(&runtime_path).map_err(|e| e.to_string())?;
+    let hosts_name = opts
+        .container_name
+        .clone()
+        .unwrap_or_else(|| container_id.to_string());
+    hosts::write_hosts(&runtime_path, &hosts_name, assigned_ip, &opts.networks)
+        .map_err(|e| e.to_string())?;
 
     tokio::task::spawn_blocking(move || {
         match unsafe { fork() }.expect("[HOST] Failed to fork") {
@@ -268,7 +275,7 @@ pub async fn spawn_detach_container(
                     MsFlags::empty(),
                     None::<&str>,
                 )
-                .expect("Failed to mount /proc to container");
+                .expect("Failed to mount /sys to container");
 
                 mount(
                     Some("/dev"),
@@ -277,7 +284,7 @@ pub async fn spawn_detach_container(
                     MsFlags::MS_BIND,
                     None::<&str>,
                 )
-                .expect("Failed to mount /proc to container");
+                .expect("Failed to mount /dev to container");
 
                 // Volumes & bind mounts
                 let container_init_path = merged_rootfs.join("dev/.crabtainer_init");
@@ -301,6 +308,9 @@ pub async fn spawn_detach_container(
                     None::<&str>,
                 )
                 .expect("[ERROR] Failed to mount init program");
+
+                hosts::bind_hosts(&merged_rootfs, &container_workdir.join("hosts"))
+                    .expect("[ERROR] Failed to mount hosts file");
 
                 for vol in opts.volumes.iter() {
                     let splited: Vec<&str> = vol.split(':').collect();
@@ -715,6 +725,13 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
 
     let container_workdir = CrabtainerPaths::runtime_dir().join(&container_id);
 
+    let hosts_name = opts
+        .container_name
+        .clone()
+        .unwrap_or_else(|| container_id.to_string());
+    hosts::write_hosts(&container_workdir, &hosts_name, assigned_ip, &opts.networks)
+        .map_err(|e| e.to_string())?;
+
     let upper_dir = container_workdir.join("upper");
     let work_dir = container_workdir.join("work");
     let merged_rootfs = container_workdir.join("rootfs");
@@ -758,7 +775,7 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         MsFlags::empty(),
         None::<&str>,
     )
-    .expect("Failed to mount /proc to container");
+    .expect("Failed to mount /sys to container");
 
     mount(
         Some("/dev"),
@@ -767,7 +784,7 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         MsFlags::MS_BIND,
         None::<&str>,
     )
-    .expect("Failed to mount /proc to container");
+    .expect("Failed to mount /dev to container");
 
     // Volumes & bind mounts
     let container_init_path = merged_rootfs.join("dev/.crabtainer_init");
@@ -782,6 +799,9 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         .write(true)
         .open(&container_init_path)
         .expect("[ERROR] Failed to open dev/.crabtainer_init");
+
+    hosts::bind_hosts(&merged_rootfs, &container_workdir.join("hosts"))
+        .expect("[ERROR] Failed to mount hosts file");
 
     mount(
         Some(container_init_localization.to_str().unwrap()),
