@@ -82,7 +82,7 @@ enum Commands {
         volume: Vec<String>,
 
         /// Attach the container to a network (repeatable, first one is primary)
-        #[arg(short = 'N', long, action = clap::ArgAction::Append, default_values_t = vec!["default".to_string()])]
+        #[arg(long, action = clap::ArgAction::Append, default_values_t = vec!["default".to_string()])]
         network: Vec<String>,
 
         /// Set maximum memoryt limit specified in MB

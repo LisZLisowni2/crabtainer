@@ -7,6 +7,7 @@
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
@@ -119,6 +120,9 @@ pub struct RuntimeConfig {
     /// Networks the container is attached to (first one is the primary).
     #[serde(default = "default_networks")]
     pub networks: Vec<String>,
+
+    #[serde(default)]
+    pub network_ips: HashMap<String, Ipv4Addr>,
 }
 
 fn default_networks() -> Vec<String> {

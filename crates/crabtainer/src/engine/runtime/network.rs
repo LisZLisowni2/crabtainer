@@ -193,6 +193,38 @@ impl Network {
             })
             .collect()
     }
+
+    pub async fn allocate_ips(nets: &[Network], id: &String) -> Result<Vec<Ipv4Addr>, String> {
+        let mut ips = Vec::new();
+
+        for n in nets {
+            let res = async {
+                let ipam =
+                    Ipam::new(&n.subnet.to_string(), n.ipam_path()).map_err(|e| e.to_string())?;
+                ipam.allocate(id).await.map_err(|e| e.to_string())
+            }
+            .await;
+
+            match res {
+                Ok(ip) => ips.push(ip),
+                Err(e) => {
+                    Network::release_ips(&nets[..ips.len()], id).await;
+                    return Err(format!("Network '{}': {}", n.name, e));
+                }
+            }
+        }
+        Ok(ips)
+    }
+
+    pub async fn release_ips(nets: &[Network], id: &String) {
+        for n in nets {
+            if let Ok(ipam) = Ipam::new(&n.subnet.to_string(), n.ipam_path())
+                && let Err(e) = ipam.release(id).await
+            {
+                eprintln!("[WARN] Failed to release IP in '{}': {}", n.name, e);
+            }
+        }
+    }
 }
 
 /// Manages bridge networking for the container runtime.
@@ -636,6 +668,7 @@ impl NetworkManager {
         container_pid: i32,
         ip: Ipv4Addr,
         handle: Handle,
+        index: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let temp_network_manager = Self {
             gateway_ip: self.gateway_ip,
@@ -645,7 +678,7 @@ impl NetworkManager {
         };
 
         if let Err(e) = temp_network_manager
-            .attach_container(container_id, container_pid, ip)
+            .attach_container(container_id, container_pid, ip, index)
             .await
         {
             eprintln!("[NETWORK] Failed to attach container to IP address: {}", e);
@@ -866,14 +899,15 @@ impl NetworkManager {
         container_id: &str,
         container_pid: i32,
         ip: Ipv4Addr,
+        index: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if fs::metadata(format!("/proc/{}/ns/net", container_pid)).is_err() {
             return Ok(());
         }
 
         let short_id = &container_id[..6.min(container_id.len())];
-        let veth_host = format!("veth_{}", short_id);
-        let veth_cont = format!("vethc_{}", short_id);
+        let veth_host = format!("veth_{}_{}", short_id, index);
+        let veth_cont = format!("vethc_{}_{}", short_id, index);
 
         println!(
             "[NETWORK] Creating new pair link for container {}: {} <-> {}",
@@ -926,6 +960,7 @@ impl NetworkManager {
 
         let gateway_ip = self.gateway_ip;
         let subnet_prefix = self.subnet_prefix;
+        let is_primary = index == 0;
 
         tokio::task::spawn_blocking(
             move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -993,6 +1028,18 @@ impl NetworkManager {
                                             LinkMessageBuilder::<LinkUnspec>::default()
                                                 .index(lo.header.index)
                                                 .up()
+                                                .build(),
+                                        )
+                                        .execute()
+                                        .await?;
+                                }
+
+                                if is_primary {
+                                    handle
+                                        .route()
+                                        .add(
+                                            RouteMessageBuilder::<Ipv4Addr>::default()
+                                                .gateway(gateway_ip)
                                                 .build(),
                                         )
                                         .execute()

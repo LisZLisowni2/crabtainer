@@ -8,7 +8,7 @@
 //! ([`spawn_detach_container`]) execution live here.
 
 use crate::engine::runtime::cgroups::{attach_process_to_cgroup, setup_cgroups};
-use crate::engine::runtime::network::{Ipam, Network, NetworkManager};
+use crate::engine::runtime::network::{Network, NetworkManager};
 use crate::engine::runtime::options::{ContainerOptions, ContainerStatus};
 use crate::engine::runtime::refresh::save_boot_id;
 use crate::engine::runtime::volume::VolumeConfig;
@@ -124,14 +124,8 @@ pub async fn spawn_detach_container(
         managers.push(m);
     }
 
-    let net = &nets[0];
-    let network_manager = managers.remove(0);
-    let ipam = Ipam::new(&net.subnet.to_string(), net.ipam_path()).map_err(|e| e.to_string())?;
-
-    let assigned_ip = ipam
-        .allocate(&container_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let ips = Network::allocate_ips(&nets, &container_id).await?;
+    let assigned_ip = ips[0];
 
     let runtime_path = CrabtainerPaths::runtime_dir().join(&container_id);
     fs::create_dir_all(&runtime_path).map_err(|e| e.to_string())?;
@@ -448,6 +442,11 @@ pub async fn spawn_detach_container(
                     envs: envs.clone(),
                     volumes: opts.volumes.clone(),
                     networks: opts.networks.clone(),
+                    network_ips: nets
+                        .iter()
+                        .map(|n| n.name.clone())
+                        .zip(ips.iter().copied())
+                        .collect(),
                 };
 
                 fs::write(
@@ -466,11 +465,11 @@ pub async fn spawn_detach_container(
                     .expect("[ERROR] Failed to create tokio runtime");
 
                 rt.block_on(async {
-                    let ports = network_manager
+                    let ports = managers[0]
                         .handle_ports(opts.ports.clone())
                         .await
                         .expect("Failed to handle ports");
-                    network_manager
+                    managers[0]
                         .add_port_forwarding(ports, assigned_ip)
                         .await
                         .expect("Failed to enable portforwarding");
@@ -478,20 +477,25 @@ pub async fn spawn_detach_container(
                     let (conn, handle, _) = rtnetlink::new_connection().unwrap();
                     let conn_handle = tokio::spawn(conn);
 
-                    let setup_res = network_manager
-                        .attach_container_with_custom_handle(
-                            container_id.as_str(),
-                            child_pid.as_raw(),
-                            assigned_ip,
-                            handle,
-                        )
-                        .await;
+                    for (i, (m, ip)) in managers.iter().zip(&ips).enumerate() {
+                        let handle_clone = handle.clone();
+
+                        let setup_res = m
+                            .attach_container_with_custom_handle(
+                                container_id.as_str(),
+                                child_pid.as_raw(),
+                                *ip,
+                                handle_clone,
+                                i,
+                            )
+                            .await;
+
+                        if let Err(e) = setup_res {
+                            eprintln!("[WARN] Failed to attach container: {}", e);
+                        }
+                    }
 
                     conn_handle.abort();
-
-                    if let Err(e) = setup_res {
-                        eprintln!("[WARN] Failed to attach container: {}", e);
-                    }
                 });
 
                 let container_workdir_clone = container_workdir.clone();
@@ -518,11 +522,11 @@ pub async fn spawn_detach_container(
                         Err(e) => Err(format!("[ERROR] Error waiting for child process: {:?}", e)),
                     };
 
-                    let ports = network_manager
+                    let ports = managers[0]
                         .handle_ports(opts.ports)
                         .await
                         .expect("Failed to handle ports");
-                    network_manager
+                    managers[0]
                         .remove_port_forwarding(ports, assigned_ip)
                         .await
                         .expect("Failed to enable portforwarding");
@@ -555,15 +559,7 @@ pub async fn spawn_detach_container(
                     .await
                     .unwrap();
 
-                    match ipam.release(&container_id).await {
-                        Ok(released_ip) => {
-                            println!(
-                                "[INFO] Released ip for container {}: {}",
-                                container_id, released_ip
-                            );
-                        }
-                        Err(e) => eprintln!("[WARN] Failed to release IP of container: {}", e),
-                    }
+                    Network::release_ips(&nets, &container_id).await;
 
                     if let Ok(code) = exit_status {
                         if code != 0 && code != 143 {
@@ -656,9 +652,8 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         managers.push(m);
     }
 
-    let net = &nets[0];
-    let network_manager = managers.remove(0);
-    let ipam = Ipam::new(&net.subnet.to_string(), net.ipam_path()).map_err(|e| e.to_string())?;
+    let ips = Network::allocate_ips(&nets, &container_id).await?;
+    let assigned_ip = ips[0];
 
     let layout_rootfs = layout_dir.join("rootfs");
 
@@ -704,21 +699,16 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     let mut envs = envs_from_config.clone();
     envs.extend(opts.envs);
 
-    let assigned_ip = ipam
-        .allocate(&container_id)
-        .await
-        .map_err(|e| e.to_string())?;
-
     println!(
         "[IPAM] Assigned IP for container {}: {}",
         container_id, assigned_ip
     );
 
-    let ports = network_manager
+    let ports = managers[0]
         .handle_ports(opts.ports.clone())
         .await
         .expect("Failed to handle ports");
-    network_manager
+    managers[0]
         .add_port_forwarding(ports, assigned_ip)
         .await
         .expect("Failed to create port forwarding");
@@ -923,6 +913,11 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         envs: envs.clone(),
         volumes: opts.volumes.clone(),
         networks: opts.networks.clone(),
+        network_ips: nets
+            .iter()
+            .map(|n| n.name.clone())
+            .zip(ips.iter().copied())
+            .collect(),
     };
 
     fs::write(
@@ -933,12 +928,10 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     )
     .unwrap();
 
-    if let Err(e) = network_manager
-        .attach_container(container_id.as_str(), child_pid.as_raw(), assigned_ip)
-        .await
-        .map_err(|e| e.to_string())
-    {
-        eprintln!("[WARN] Failed to attach network: {}", e);
+    for (i, (m, ip)) in managers.iter().zip(&ips).enumerate() {
+        m.attach_container(container_id.as_str(), child_pid.as_raw(), *ip, i)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     std::thread::spawn(move || {
@@ -987,24 +980,16 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
         .await
         .map_err(|e| format!("[ERROR] Error waiting for child process: {}", e))??;
 
-    let ports2 = network_manager
+    let ports2 = managers[0]
         .handle_ports(opts.ports.clone())
         .await
         .expect("Failed to handle ports");
-    network_manager
+    managers[0]
         .remove_port_forwarding(ports2, assigned_ip)
         .await
         .expect("Failed to remove port forwarding");
 
-    let released_ip = ipam
-        .release(&container_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    println!(
-        "[IPAM] Released IP for container {}: {}",
-        container_id, released_ip
-    );
-
+    Network::release_ips(&nets, &container_id).await;
     if let Err(e) = fs::remove_dir(&cgroup_dir) {
         eprintln!("[WARN] Error during cgroup deletion: {}", e);
     }
