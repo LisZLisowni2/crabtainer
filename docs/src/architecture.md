@@ -16,7 +16,7 @@ sequenceDiagram
     participant Kernel as Linux Kernel (Cgroups/NS)
 
     User->>CLI: crabtainer run --name app my-image
-    CLI->>Kernel: Create bridge, cgroups v2, overlayfs mounts
+    CLI->>Kernel: Create bridge(s), cgroups v2, overlayfs mounts
     CLI->>Kernel: clone() into new UTS/PID/MNT/NET namespaces
     CLI->>Init: Spawn crabtainer_init (PID 1) in the new namespaces
     Init->>Init: Exec container command
@@ -48,22 +48,32 @@ sequenceDiagram
    `containers/<id>/` fully describes the container. After a host reboot, a
    `refresh` pass compares the stored `boot_id` against the current one and
    reaps any "Active" container whose PID no longer belongs to this boot —
-   this is how the daemonless model stays consistent across reboots.
+   this is how the daemonless model stays consistent across reboots. The
+   `refresh` pass also unmounts dead containers' rootfs and regenerates the
+   remaining containers' `/etc/hosts` files.
+
+5. **Named networks:** Each network is a persisted
+   `(name, bridge, subnet)` triple with its own bridge, IPAM database, and
+   iptables rules. Containers can join several networks, and the generated
+   `/etc/hosts` file provides name resolution between containers that share a
+   network. See [Networking](networking.md).
 
 ## Container lifecycle (runtime path)
 
 The container runtime performs the following steps:
 
 1. **Validate & configure** — check the layout exists and gather options
-   (name, limits, ports, env, volumes, restart policy).
-2. **Networking setup** — ensure the `crabtainer0` bridge and IPAM pool are
-   ready, allocate an IP from `172.19.0.0/16`, create a `veth` pair, plug it
-   into the bridge, and install iptables rules (incl. `MASQUERADE` and
-   port-forwarding `DNAT`).
+   (name, limits, ports, env, volumes, restart policy, networks).
+2. **Networking setup** — ensure each requested network's bridge and IPAM pool
+   are ready, allocate one IP per network, create a `veth` pair per network
+   (plugging one end into the network's bridge and moving the other into the
+   container namespace), and install iptables rules (incl. `MASQUERADE`,
+   per-network isolation, and port-forwarding `DNAT`).
 3. **Cgroups v2** — create a cgroup for the container under
    `/sys/fs/cgroup/<id>/` and write `cpu.max` and `memory.max` limits.
 4. **Overlay mount** — mount the layout rootfs (lowerdir) + the container's
-   `upper/`/`work/` (upperdir) at `containers/<id>/rootfs`.
+   `upper/`/`work/` (upperdir) at `containers/<id>/rootfs`, then bind-mount
+   the generated `/etc/hosts`.
 5. **clone()** — fork a child in new **UTS, PID, mount, and network**
    namespaces; set the hostname; remount `/` as private and `pivot_root` into
    the merged rootfs; bind-mount the layout's `/proc` and
@@ -76,9 +86,12 @@ The container runtime performs the following steps:
 
 * **CPU:** `cpu.max` is written as `{quota} {period}` — e.g. `-C 2.0` maps to
   a 200% quota in a 100 ms period.
-* **Memory:** `memory.max` is set in bytes — from the CLI's `-M <MB>` or the
-  Crabtainerfile's `MEMORY_LIMIT` (which accepts `b`, `k`, `m`, `g`
-  suffixes).
+* **Memory:** `memory.max` is set in bytes — from the CLI's `-M <BYTES>` value
+  (used as a raw byte count) or the Crabtainerfile's `MEMORY_LIMIT` (which
+  accepts `b`, `k`, `m`, `g` suffixes).
+* **Defaults:** when neither the CLI nor the layout sets a limit, the CPU
+  quota is one full period (`100000` µs, i.e. one core) and memory defaults
+  to 1 GiB.
 
 ## Restart policies & autostart
 
@@ -89,7 +102,8 @@ On systemd hosts, `crabtainer system init` installs a
 `crabtainer-autostart.service` unit that calls the current binary at boot.
 
 > [!NOTE]
-> The bridge/subnet (`172.19.0.0/16`), the bridge name (`crabtainer0`), and
-> the cgroup base (`/sys/fs/cgroup`) are currently hardcoded. See
+> The default network's subnet (`172.19.0.0/16`) and bridge
+> (`crabtainer0`), the cgroup base (`/sys/fs/cgroup`), and the network pool
+> (`172.20.0.0/16`–`172.31.0.0/16`) are currently hardcoded. See
 > [Networking](networking.md) and [Storage and Volumes](storage-and-volumes.md)
 > for details.

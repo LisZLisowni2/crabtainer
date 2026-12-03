@@ -6,7 +6,8 @@
 //!   each build step.
 //! - [`instructions`] — one module per build step (`DOWNLOAD`, `FROM`, `COPY`,
 //!   `RUN`).
-//!   [`publish`] - handles conversion from layout to image
+//! - [`publish`] — derives a registry-style image (config + rootfs layer) from
+//!   a built layout.
 
 pub mod builder;
 pub mod crabtainerfile;

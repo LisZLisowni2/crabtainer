@@ -20,7 +20,8 @@ pub struct ContainerOptions {
     pub args: Vec<String>,
     /// Optional CPU limit in cores (e.g. `1.5`); overrides the layout value.
     pub cpu_limit: Option<f64>,
-    /// Optional memory limit in bytes; overrides the layout value.
+    /// Optional memory limit (CLI `-M`); overrides the layout value and is
+    /// written to `memory.max` as a raw byte count.
     pub memory_limit: Option<f64>,
     /// Optional human-friendly name; if `None` the container id is used.
     pub container_name: Option<String>,
@@ -34,7 +35,8 @@ pub struct ContainerOptions {
     pub envs: Vec<String>,
     /// Volumes or host paths to bind-mount into the container.
     pub volumes: Vec<String>,
-    /// Networks the container should join (first one is the primary)
+    /// Networks the container should join (first one is the primary and
+    /// carries the default route). Defaults to `["default"]` on the CLI.
     pub networks: Vec<String>,
 }
 
@@ -93,11 +95,11 @@ pub struct RuntimeConfig {
     pub restart_policy: RestartPolicy,
     /// Working directory inside the container.
     pub workdir: PathBuf,
-    /// IP address assigned to the container from IPAM.
+    /// Primary IP address assigned to the container from IPAM.
     pub ip_address: Ipv4Addr,
-    /// Memory limit in bytes.
+    /// Memory limit written to the cgroup's `memory.max`.
     pub memory_limit: i64,
-    /// CPU quota in microseconds per 100 ms period.
+    /// CPU quota in microseconds per 100 ms period (`cpu.max`).
     pub cpu_limit: i64,
     /// Resolved command and arguments of the container.
     pub args: Vec<String>,
@@ -120,11 +122,14 @@ pub struct RuntimeConfig {
     /// Networks the container is attached to (first one is the primary).
     #[serde(default = "default_networks")]
     pub networks: Vec<String>,
-
+    /// Network name → the address leased on that network. Older configs
+    /// without this map deserialize to an empty map.
     #[serde(default)]
     pub network_ips: HashMap<String, Ipv4Addr>,
 }
 
+/// Serde default for [`RuntimeConfig::networks`]: the built-in default
+/// network.
 fn default_networks() -> Vec<String> {
     vec!["default".to_string()]
 }

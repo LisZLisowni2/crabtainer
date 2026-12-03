@@ -19,7 +19,9 @@ DOWNLOAD <IMAGE_REF> AS <ALIAS> [OVERRIDE]
   `ghcr.io/astral-sh/uv:python3.14-trixie-slim`.
 * `OVERRIDE` re-downloads the image even if one with the same alias is
   already stored; without it, an existing image is reused.
-* Alias names are sanitized for storage (`/` and `.` become `_`).
+* Keep aliases to plain names (letters, digits, `-`, `_`). `FROM` sanitizes
+  `/` and `.` in the alias when it looks the image up, so aliases containing
+  those characters will not be found.
 
 > [!NOTE]
 > `image pull <IMAGE> <ALIAS>` is the CLI equivalent — see

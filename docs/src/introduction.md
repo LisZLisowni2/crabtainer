@@ -18,8 +18,9 @@ split, no orchestration.
 - **Complete Isolation:** Each container runs in its own UTS, PID, mount, and
   network namespaces with an OverlayFS rootfs, guarded by a minimal
   `crabtainer_init` as PID 1.
-- **Container Networking:** A per-host `crabtainer0` bridge with IPAM,
-  NAT, and port forwarding (`-p 8000:80`).
+- **Container Networking:** Named bridge networks with per-network IPAM, NAT,
+  network isolation, generated `/etc/hosts` name resolution, and port
+  forwarding (`-p 8000:80`).
 - **Persistence:** Named volumes and bind mounts survive container removal;
   restart policies plus boot-time autostart (systemd) keep detached workloads
   alive.
@@ -34,7 +35,7 @@ split, no orchestration.
 | [Crabtainerfile Reference](crabtainerfile.md) | Build-file syntax and `.crabtainerignore` |
 | [CLI Reference](cli-reference.md) | Every command, flag, and example |
 | [Managing Containers](lifecycle.md) | Run modes, restart policies, exec, cleanup |
-| [Networking](networking.md) | Bridge, IPAM, port forwarding, troubleshooting |
+| [Networking](networking.md) | Bridge networks, IPAM, DNS, port forwarding |
 | [Storage and Volumes](storage-and-volumes.md) | Directory layout, images/layouts, volumes |
 | [Daemonless Architecture](architecture.md) | How the runtime works under the hood |
 | [Troubleshooting](troubleshooting.md) | Common problems and their fixes |

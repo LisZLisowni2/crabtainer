@@ -5,15 +5,16 @@
 //! - [`container`] — container lifecycle: overlayfs mount, namespace
 //!   creation, pivot root, and process exec.
 //! - [`cgroups`] — cgroup v2 resource limits and process attachment.
-//! - [`network`] — bridge networking and IP allocation (IPAM).
-//! - [`autostart`] - manage autostarting after computer restarts
-//! - [`exec`] - execute command inside container
-//! - [`refresh`] - check status of containers (mainly after PC's restart)
-//! - [`start`] - start the stopped container
-//! - [`stop`] - stop the active container
-//! - [`options`] - specifications for container and restart policy
-//! - [`volume`] - volume's config struct
-//! - [`hosts`] - manage hosts file (DNS)
+//! - [`network`] — named bridge networks, per-network IPAM, veth wiring, and
+//!   iptables NAT/port-forwarding rules.
+//! - [`hosts`] — per-container `/etc/hosts` generation and live refresh for
+//!   container name resolution.
+//! - [`volume`] — the persisted named-volume config.
+//! - [`autostart`] — re-spawn detached containers after a host reboot.
+//! - [`exec`] — execute a command inside a running container.
+//! - [`refresh`] — reconcile container states after crashes or reboots.
+//! - [`start`] — manually start or restart an existing container.
+//! - [`stop`] — stop an active container.
 
 pub mod autostart;
 pub mod cgroups;

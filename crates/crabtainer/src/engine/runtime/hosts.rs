@@ -1,3 +1,15 @@
+//! Per-container `/etc/hosts` generation and name resolution.
+//!
+//! Every container gets a generated `containers/<id>/hosts` file that is
+//! bind-mounted over its `/etc/hosts`. Besides the loopback entries and the
+//! container's own name, it lists every other `Active` container that shares
+//! at least one network, resolved to that container's IP on a shared network.
+//! This is how containers can reach each other by name without a DNS server.
+//!
+//! Files are regenerated when containers start/exit and by
+//! [`refresh_container_states`](crate::engine::runtime::refresh::refresh_container_states).
+//! Bulk refreshes are serialized through `<base>/hosts.lock` so concurrent
+//! container operations do not clobber each other.
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -10,6 +22,20 @@ use crate::engine::{
     support::paths::CrabtainerPaths,
 };
 
+/// Renders the `/etc/hosts` contents for one container.
+///
+/// The output always starts with the IPv4/IPv6 loopback entries and the
+/// container's own `ip name` line. Each `others` entry is added only when it
+/// is `Active`, is not the container itself, and shares at least one network
+/// with it; the first shared network from `networks` determines which of the
+/// other container's addresses is used.
+///
+/// # Arguments
+///
+/// * `name` - Name of the container being rendered (its `--name` or id).
+/// * `ip` - The container's own primary IP address.
+/// * `networks` - Networks the container is attached to, primary first.
+/// * `others` - Persisted configs of all containers to consider.
 pub fn render_hosts(
     name: &str,
     ip: Ipv4Addr,
@@ -38,6 +64,10 @@ pub fn render_hosts(
     out
 }
 
+/// Loads the persisted [`RuntimeConfig`] of every container.
+///
+/// Unreadable or malformed `config.json` files are skipped; a missing runtime
+/// directory yields an empty list.
 pub fn read_all_configs() -> Vec<RuntimeConfig> {
     let Ok(dir) = std::fs::read_dir(CrabtainerPaths::runtime_dir()) else {
         return vec![];
@@ -51,6 +81,14 @@ pub fn read_all_configs() -> Vec<RuntimeConfig> {
         .collect()
 }
 
+/// Writes a freshly rendered `hosts` file into `container_dir`.
+///
+/// Returns the path of the written file (`containers/<id>/hosts`), which the
+/// runtime later bind-mounts over `/etc/hosts`.
+///
+/// # Errors
+///
+/// Returns an IO error when the file cannot be written.
 pub fn write_hosts(
     container_dir: &Path,
     name: &str,
@@ -62,6 +100,15 @@ pub fn write_hosts(
     Ok(path)
 }
 
+/// Bind-mounts a generated `hosts` file at `<rootfs>/etc/hosts`.
+///
+/// Creates `/etc` and an empty `/etc/hosts` first if the image does not
+/// provide them, so the mount always has a target.
+///
+/// # Errors
+///
+/// Returns an error string if the directories/file cannot be created or the
+/// bind mount fails.
 pub fn bind_hosts(merged_rootfs: &Path, hosts_file: &Path) -> Result<(), String> {
     let target = merged_rootfs.join("etc/hosts");
 
@@ -84,6 +131,10 @@ pub fn bind_hosts(merged_rootfs: &Path, hosts_file: &Path) -> Result<(), String>
     .map_err(|e| format!("Failed to bind /etc/hosts: {}", e))
 }
 
+/// Takes an exclusive advisory lock on `<base>/hosts.lock`.
+///
+/// Returns `None` when the lock file cannot be opened or locked; callers may
+/// then proceed without the lock and log a warning.
 fn lock_hosts() -> Option<std::fs::File> {
     let path = CrabtainerPaths::base_dir().join("hosts.lock");
 
@@ -98,6 +149,11 @@ fn lock_hosts() -> Option<std::fs::File> {
     Some(file)
 }
 
+/// Regenerates the `hosts` file of every `Active` container.
+///
+/// Holds the hosts lock for the duration of the update and only rewrites a
+/// file when its contents actually changed. Containers without a `hosts`
+/// file (or without a readable config) are skipped.
 pub fn refresh_all_hosts() {
     let _lock = lock_hosts();
     if _lock.is_none() {

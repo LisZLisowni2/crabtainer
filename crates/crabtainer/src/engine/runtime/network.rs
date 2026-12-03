@@ -1,11 +1,15 @@
-//! Container networking: bridge setup, veth wiring, IPAM, and iptables
-//! rules.
+//! Container networking: named bridge networks, veth wiring, IPAM, and
+//! iptables rules.
 //!
-//! [`NetworkManager`] creates the `crabtainer0` bridge, attaches per-container
-//! veth pairs into their network namespaces, and manages iptables NAT/forward
-//! rules (including port forwarding). [`Ipam`] leases IP addresses from a
-//! subnet, persisting allocations to a JSON database so they survive
-//! restarts.
+//! A [`Network`] is a persisted `(name, bridge, subnet)` triple. The built-in
+//! `default` network uses the `crabtainer0` bridge and `172.19.0.0/16`, while
+//! additional networks get an auto-selected subnet (or an explicit one) and an
+//! auto-selected bridge. One [`NetworkManager`] is created per network to
+//! create its bridge, attach per-container veth pairs into the container's
+//! network namespace, and manage iptables NAT/forward/isolation rules
+//! (including port forwarding). Each network has its own [`Ipam`], which
+//! leases addresses from that network's subnet and persists allocations to a
+//! JSON database so they survive restarts.
 
 use futures::stream::TryStreamExt;
 use ipnet::Ipv4Net;
@@ -28,13 +32,19 @@ use tokio::sync::Mutex;
 use crate::engine::runtime::options::{ContainerStatus, RuntimeConfig};
 use crate::engine::support::paths::CrabtainerPaths;
 
+/// The iptables rule strings shared by one bridge network.
 struct NetworkRules {
+    /// Outbound NAT for the network's subnet.
     masquerade: String,
+    /// Allow forwarding from the subnet out through the bridge.
     forward: String,
+    /// Accept established/related return traffic from the bridge.
     returning: String,
+    /// Allow traffic between containers on the same bridge.
     intra: String,
 }
 
+/// Builds the [`NetworkRules`] for a bridge and its subnet.
 fn network_rules(bridge: &str, subnet: &str) -> NetworkRules {
     NetworkRules {
         masquerade: format!("-s {} ! -o {} -j MASQUERADE", subnet, bridge),
@@ -47,14 +57,24 @@ fn network_rules(bridge: &str, subnet: &str) -> NetworkRules {
     }
 }
 
+/// A named bridge network containers can be attached to.
+///
+/// Stored as `<base>/networks/<name>/network.json`. The built-in default
+/// network (see [`Network::default_network`]) is always available even when it
+/// has not been materialized on disk yet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Network {
+    /// User-facing network name (e.g. `default`, `backend`).
     pub name: String,
+    /// Host bridge interface backing this network (e.g. `crabtainer0`).
     pub bridge_name: String,
+    /// IPv4 subnet routed through the bridge.
     pub subnet: Ipv4Net,
 }
 
 impl Network {
+    /// Returns the built-in default network: `default` on bridge
+    /// `crabtainer0` with subnet `172.19.0.0/16`.
     pub fn default_network() -> Self {
         Self {
             name: "default".to_string(),
@@ -63,22 +83,32 @@ impl Network {
         }
     }
 
+    /// Directory holding this network's persisted state
+    /// (`<base>/networks/<name>`).
     pub fn base_dir(&self) -> PathBuf {
         CrabtainerPaths::networks_dir().join(&self.name)
     }
 
+    /// Path of this network's IPAM database
+    /// (`<base>/networks/<name>/ipam.json`).
     pub fn ipam_path(&self) -> PathBuf {
         self.base_dir().join("ipam.json")
     }
 
+    /// First usable host address of the subnet, used as the bridge gateway.
     pub fn gateway(&self) -> Ipv4Addr {
         self.subnet.hosts().next().unwrap()
     }
 
+    /// Prefix length of the subnet (e.g. `16` for `/16`).
     pub fn prefix(&self) -> u8 {
         self.subnet.prefix_len()
     }
 
+    /// Loads every persisted network from `<base>/networks`.
+    ///
+    /// The built-in `default` network is appended when no `default` entry
+    /// exists on disk, so callers can always resolve it by name.
     pub fn all() -> Vec<Network> {
         let store = CrabtainerPaths::networks_dir();
         let mut nets: Vec<Network> = fs::read_dir(store)
@@ -95,6 +125,12 @@ impl Network {
         nets
     }
 
+    /// Persists this network as `network.json` under [`base_dir`](Self::base_dir).
+    ///
+    /// # Errors
+    ///
+    /// Returns an IO error when the directory cannot be created or the file
+    /// cannot be written.
     pub fn save(&self) -> std::io::Result<()> {
         let dir = self.base_dir();
         fs::create_dir_all(&dir)?;
@@ -104,6 +140,18 @@ impl Network {
         )
     }
 
+    /// Builds a new named network, rejecting duplicate names and overlapping
+    /// subnets.
+    ///
+    /// When `subnet` is `None`, the first free `/16` in `172.20.0.0/16` …
+    /// `172.31.0.0/16` is chosen. The bridge is the first unused
+    /// `crabtainer<N>`; since the default network owns `crabtainer0`, the
+    /// first custom network gets `crabtainer1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error string for duplicate names, invalid
+    /// subnets, exhausted subnet space, or overlaps with `existing`.
     pub fn new_named(
         name: &str,
         subnet: Option<&str>,
@@ -149,6 +197,12 @@ impl Network {
         })
     }
 
+    /// Looks up a network by name, including the implicit `default` network.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string pointing at `crabtainer network create` when
+    /// the name is unknown.
     pub fn get(name: &str) -> Result<Network, String> {
         Network::all()
             .into_iter()
@@ -161,6 +215,15 @@ impl Network {
             })
     }
 
+    /// Resolves a list of network names into [`Network`] values.
+    ///
+    /// Names must be non-empty and unique; the first entry is the container's
+    /// primary network (it carries the default route).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string for an empty list, duplicate names, or unknown
+    /// networks.
     pub fn resolve_all(names: &[String]) -> Result<Vec<Network>, String> {
         if names.is_empty() {
             return Err("Container needs at least one network".to_string());
@@ -179,6 +242,9 @@ impl Network {
         Ok(nets)
     }
 
+    /// Returns the names of all `Active` containers attached to `name`.
+    ///
+    /// Used to refuse deleting a network that is still in use.
     pub fn active_users(name: &str) -> Vec<String> {
         let Ok(dir) = fs::read_dir(CrabtainerPaths::runtime_dir()) else {
             return vec![];
@@ -194,6 +260,15 @@ impl Network {
             .collect()
     }
 
+    /// Allocates one IP address per network in `nets` for container `id`.
+    ///
+    /// Addresses are leased from each network's own IPAM database. If any
+    /// allocation fails, the leases already obtained are released again so no
+    /// addresses leak.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string naming the failing network.
     pub async fn allocate_ips(nets: &[Network], id: &String) -> Result<Vec<Ipv4Addr>, String> {
         let mut ips = Vec::new();
 
@@ -216,6 +291,10 @@ impl Network {
         Ok(ips)
     }
 
+    /// Releases the leases held by container `id` in every network in `nets`.
+    ///
+    /// Failures are logged as warnings and do not abort the remaining
+    /// releases.
     pub async fn release_ips(nets: &[Network], id: &String) {
         for n in nets {
             if let Ok(ipam) = Ipam::new(&n.subnet.to_string(), n.ipam_path())
@@ -227,19 +306,20 @@ impl Network {
     }
 }
 
-/// Manages bridge networking for the container runtime.
+/// Manages bridge networking for one [`Network`].
 ///
-/// Owns an rtnetlink [`Handle`] plus the identity of the shared bridge
-/// (`crabtainer0`) and its subnet. One instance is created per container
-/// spawn (or per host-level operation) and drives the netlink `Handle`.
+/// Owns an rtnetlink [`Handle`] plus the identity of the bridge (for example
+/// `crabtainer0`) and its subnet. Instances are created per network — one per
+/// container spawn when several networks are attached, or one for host-level
+/// operations such as `network create`/`network rm`.
 pub struct NetworkManager {
     /// rtnetlink connection handle used for all netlink requests.
     handle: Handle,
-    /// Name of the bridge interface (`crabtainer0`).
+    /// Name of the bridge interface backing this network.
     bridge_name: String,
-    /// Gateway IP of the container subnet on the bridge.
+    /// Gateway IP of the network's subnet on the bridge.
     gateway_ip: Ipv4Addr,
-    /// Prefix length of the container subnet (e.g. `16` for `/16`).
+    /// Prefix length of the network's subnet (e.g. `16` for `/16`).
     subnet_prefix: u8,
 }
 
@@ -281,7 +361,8 @@ pub enum IpamError {
     SerializationError(#[from] serde_json::Error),
 }
 
-/// Serializable snapshot of the IPAM state, stored in `<base>/ipam.json`.
+/// Serializable snapshot of one network's IPAM state, stored in
+/// `<base>/networks/<name>/ipam.json`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IpamState {
     /// The subnet addresses are allocated from.
@@ -292,10 +373,11 @@ pub struct IpamState {
     allocations: HashMap<String, Ipv4Addr>,
 }
 
-/// Allocates and releases container IP addresses from a subnet.
+/// Allocates and releases container IP addresses from one network's subnet.
 ///
-/// State is persisted to a JSON database on every mutation, so leases survive
-/// process restarts. A temporary file plus rename keeps the write atomic.
+/// State is persisted to that network's JSON database on every mutation, so
+/// leases survive process restarts. A lock file serializes concurrent
+/// allocations, and a temporary file plus rename keeps each write atomic.
 pub struct Ipam {
     /// Path of the JSON state database.
     db_path: PathBuf,
@@ -471,13 +553,11 @@ impl Ipam {
 }
 
 impl NetworkManager {
-    /// Creates a [`NetworkManager`] on a fresh rtnetlink connection.
+    /// Creates a [`NetworkManager`] for `net` on a fresh rtnetlink connection.
     ///
     /// # Arguments
     ///
-    /// * `bridge_name` - Name of the bridge interface (`crabtainer0`).
-    /// * `gateway_ip` - Gateway IP assigned to the bridge.
-    /// * `subnet_prefix` - Prefix length of the container subnet.
+    /// * `net` - Network whose bridge name, subnet, and prefix are driven.
     ///
     /// # Errors
     ///
@@ -494,10 +574,11 @@ impl NetworkManager {
         })
     }
 
-    /// Creates the host-side container network: the bridge interface, its
-    /// gateway address, bringing it up, and the iptables NAT/forward rules.
+    /// Creates the host-side network: the bridge interface, its gateway
+    /// address, bringing it up, and the iptables NAT/forward/isolation rules.
     ///
-    /// Skips everything (with a warning) when the bridge already exists.
+    /// Returns early when the bridge already exists, so it is safe to call on
+    /// every container start.
     ///
     /// # Errors
     ///
@@ -660,6 +741,12 @@ impl NetworkManager {
         Ok(())
     }
 
+    /// Installs the rules that keep crabtainer networks isolated from each
+    /// other while allowing traffic within one bridge.
+    ///
+    /// An `ACCEPT` for traffic that stays on this bridge and a `DROP` for
+    /// traffic between any two `crabtainer*` bridges are inserted at the top
+    /// of the `CRABTAINER` chain, with the `ACCEPT` evaluated first.
     async fn add_isolation_rules(
         &self,
         bridge_name: &str,
@@ -898,13 +985,15 @@ impl NetworkManager {
         Ok(())
     }
 
-    /// Attaches a running container to the bridge network.
+    /// Attaches a running container to this network's bridge.
     ///
-    /// Creates a veth pair (`veth_<short-id>` on the host, `vethc_<short-id>`
-    /// in the container), slaves the host side to the bridge, moves the
-    /// container side into the container's network namespace, then — inside
-    /// that namespace — brings the interface up, assigns `ip`, adds a default
-    /// route via the gateway, and brings `lo` up.
+    /// Creates a veth pair (`veth_<short-id>_<index>` on the host,
+    /// `vethc_<short-id>_<index>` in the container), slaves the host side to
+    /// the bridge, moves the container side into the container's network
+    /// namespace, then — inside that namespace — brings the interface up,
+    /// assigns `ip`, adds a route via the gateway, and brings `lo` up. When
+    /// `index` is `0` (the primary network) an additional default route is
+    /// installed.
     ///
     /// Returns early when the container has no network namespace (e.g. it
     /// already exited).
@@ -913,7 +1002,9 @@ impl NetworkManager {
     ///
     /// * `container_id` - Container id, used for the veth names.
     /// * `container_pid` - Host PID of the container's root process.
-    /// * `ip` - IP address to assign inside the container.
+    /// * `ip` - IP address to assign inside the container on this network.
+    /// * `index` - Position of the network in the container's network list;
+    ///   `0` marks the primary network.
     ///
     /// # Errors
     ///
@@ -1111,6 +1202,15 @@ impl NetworkManager {
         }
     }
 
+    /// Tears down this network's host side: removes its iptables rules and
+    /// deletes the bridge interface.
+    ///
+    /// The exported methods do not remove the persisted network directory;
+    /// the caller (`network rm`) does that after this succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Fails if iptables cannot be invoked or the bridge cannot be deleted.
     pub async fn delete_network(&self) -> Result<(), Box<dyn std::error::Error>> {
         let subnet = Ipv4Net::new(self.gateway_ip, self.subnet_prefix)?
             .trunc()

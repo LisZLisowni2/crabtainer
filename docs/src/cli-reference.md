@@ -26,11 +26,12 @@ Runs a container from a previously built layout.
 | `--rm` | Remove the container directory after it exits. |
 | `-n, --name <NAME>` | Assign a human-friendly name (must be unique). |
 | `-C, --cpu-limit <CORES>` | Maximum CPU limit in cores, e.g. `1.5`. |
-| `-M, --memory-limit <MB>` | Maximum memory limit in MB (numeric value, e.g. `2048`). |
+| `-M, --memory-limit <BYTES>` | Maximum memory limit. The value is written to the cgroup's `memory.max` as a raw byte count, e.g. `-M 536870912` for 512 MiB. |
 | `-p, --port <HOST_CONTAINER>` | Forward a port (repeatable), e.g. `-p 8000:80`. See [Networking](networking.md). |
 | `-e, --env <KEY=VALUE>` | Set an environment variable (repeatable). |
 | `-v, --volume <SRC:DST>` | Mount a named volume or host path (repeatable). See [Storage and Volumes](storage-and-volumes.md). |
-| `-r, --restart <POLICY>` | Restart policy: `never` (default), `onfailure`, `unless-stopped`, `always`. See [Managing Containers](lifecycle.md). |
+| `--network <NAME>` | Attach the container to a network (repeatable; defaults to `default`). The first network is primary. See [Networking](networking.md). |
+| `-r, --restart <POLICY>` | Restart policy: `never` (default), `on-failure`, `unless-stopped`, `always`. See [Managing Containers](lifecycle.md). |
 | `-c, --command <CMD>` | Override the container's command. Trailing arguments are passed to it. |
 
 Examples:
@@ -41,9 +42,12 @@ sudo crabtainer run myapp-v1
 
 # Detached, named, with limits, port forwarding, env and a volume
 sudo crabtainer run -d --name production-app \
-  -C 2.0 -M 1024 -p 8080:80 \
+  -C 2.0 -M 536870912 -p 8080:80 \
   -e MODE=release -v data:/app/data \
   myapp-v1
+
+# Attach to a custom network (the first one is primary)
+sudo crabtainer run --network backend myapp-v1
 
 # Run a custom command
 sudo crabtainer run --name debug myapp-v1 -c /bin/sh echo hello
@@ -64,7 +68,9 @@ Builds a layout (rootfs + OCI config) from a `Crabtainerfile`.
 | `-f, --file <FILE>` | Path to the Crabtainerfile. Defaults to `./Crabtainerfile`. |
 | `-t, --tag <TAG>` | Tag assigned to the built layout. |
 
-Fails if a layout with that tag already exists.
+If a layout with that tag already exists, Crabtainer prints a warning and
+builds into the existing directory (it does not remove the old contents
+first). Remove the layout beforehand for a clean rebuild.
 
 ```bash
 sudo crabtainer build -f Crabtainerfile -t myapp-v1
@@ -90,7 +96,8 @@ crabtainer start <NAME>
 ```
 
 Starts a stopped container again with its original options (layout, args,
-limits, ports, volumes). Detached containers are re-spawned detached.
+limits, ports, volumes, networks). Detached containers are re-spawned
+detached.
 
 ---
 
@@ -100,8 +107,8 @@ limits, ports, volumes). Detached containers are re-spawned detached.
 crabtainer restart <NAME>
 ```
 
-Stops and then starts an **active** container. Non-active containers are
-rejected.
+Stops and then starts an **active** container, reusing its stored options.
+Containers that are not active are rejected; use `start` for those.
 
 ---
 
@@ -204,7 +211,7 @@ crabtainer layout <ACTION>
 | `layout ls` | List built layouts with their sizes. |
 | `layout rm <TAG\|".">` | Remove a layout. Refuses when a container still uses it; `.` removes all unused layouts after confirmation. |
 | `layout inspect <TAG>` | Print the layout's OCI spec (`config.json`) in JSON. |
-| `layout publish <TAG>` | Convert layout to image. |
+| `layout publish <TAG> <NAME>` | Convert layout `<TAG>` into an image stored under the alias `<NAME>`. |
 
 ---
 
@@ -218,9 +225,25 @@ crabtainer volume <ACTION>
 | --- | --- |
 | `volume create <NAME>` | Create a new named volume. |
 | `volume ls` | List volumes and their sizes. |
-| `volume remove <NAME>` | Delete a volume directory. |
+| `volume rm <NAME>` | Delete a volume directory. |
 | `volume prune` | **Not implemented** — currently a no-op stub. |
-| `volume inspect` | Print the volume's spec in JSON. |
+| `volume inspect <NAME>` | Print the volume's spec in JSON. |
+
+---
+
+## `network` — Manage networks
+
+```text
+crabtainer network <ACTION>
+```
+
+| Action | Description |
+| --- | --- |
+| `network create <NAME> [--subnet <CIDR>]` | Create a named bridge network. Without `--subnet`, the first free `/16` in `172.20.0.0/16`–`172.31.0.0/16` is used and the bridge is the next free `crabtainer<N>`. |
+| `network ls` | List networks with their bridge and subnet (always includes `default`). |
+| `network rm <NAME>` | Delete a network. The `default` network cannot be removed, and a network in use by an `Active` container is refused. |
+
+See [Networking](networking.md) for details.
 
 ---
 

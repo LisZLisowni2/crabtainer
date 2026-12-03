@@ -23,7 +23,8 @@ everything runs from a single directory tree.
 │       └── rootfs/           # Merged filesystem, used as overlay lowerdir
 ├── containers/      # Per-container runtime state
 │   └── <id>/
-│       ├── config.json       # RuntimeConfig (pid, status, limits, mounts…)
+│       ├── config.json       # RuntimeConfig (pid, status, limits, networks…)
+│       ├── hosts             # Generated /etc/hosts (bind-mounted)
 │       ├── rootfs/           # Overlay mountpoint (merged view)
 │       ├── upper/            # Overlayfs upper layer (writes)
 │       ├── work/             # Overlayfs work dir
@@ -31,11 +32,23 @@ everything runs from a single directory tree.
 │       └── container.log     # (detached) stdout/stderr
 ├── volumes/         # Named volumes
 │   └── <name>/
-└── ipam.json        # IP address leases for the bridge subnet
+│       ├── config.json       # VolumeConfig (name, creation date)
+│       └── _data/            # Volume contents
+├── networks/        # Bridge network definitions
+│   └── <name>/
+│       ├── network.json      # Network (name, bridge, subnet)
+│       ├── ipam.json         # IP leases for this network
+│       └── ipam.lock         # Serializes concurrent IPAM updates
+└── hosts.lock       # Serializes /etc/hosts regeneration
 ```
 
-The directories are created on demand by `CrabtainerPaths::init_system_dirs()`
-(the first `image pull` / `build` / `run` call will create them).
+The `default` network is implicit — it is always available even before a
+`networks/default/` directory exists. Its bridge is `crabtainer0` and its
+subnet is `172.19.0.0/16`.
+
+The directories are created on demand by `CrabtainerPaths::init_system_dirs()`,
+which runs when an image is downloaded (`crabtainer image pull` or a
+`DOWNLOAD` instruction).
 
 ## Images vs. layouts
 
@@ -61,7 +74,9 @@ consult, only the files on disk. It records:
 * Container id, name (if any), and the layout tag it was created from
 * `pid` and `boot_id` (used to detect stale processes after a host reboot)
 * `status`: `Active`, `Stopped`, `Exited`, or `Error`
-* `ip_address` (assigned from the IPAM pool)
+* `ip_address` (primary address, leased from the primary network's IPAM pool)
+* `networks` (ordered list; the first is primary) and `network_ips` (network
+  name → leased address)
 * Restart policy, detached flag, and `--rm` flag
 * The command line, environment, CPU/memory limits, ports, and volumes
 
@@ -76,14 +91,15 @@ Two kinds of mounts can be attached with `-v`/`--volume`:
 
 ### Named volumes
 
-* Stored under `volumes/<name>/`.
+* Stored under `volumes/<name>/`, with contents in `_data/` and metadata in
+  `config.json`.
 * Created on first use: if the named volume does not exist yet, the container
   directory at the destination path is **seeded** into the volume (i.e. the
   image's existing files are copied in once), then the volume is mounted over
   that path.
 * Persist independently of the container; removing the container does not
   remove the volume.
-* Manage them with `crabtainer volume create|ls|remove`.
+* Manage them with `crabtainer volume create|ls|rm|inspect`.
 
 ### Bind mounts
 
@@ -97,7 +113,8 @@ Two kinds of mounts can be attached with `-v`/`--volume`:
 * `crabtainer rm <name>` / `rm .` removes **stopped/exited** containers
   (their directory trees, including overlay upper/work dirs).
 * `crabtainer layout rm <tag>` / `rm .` removes built layouts, refusing to
-  delete layouts still referenced by active containers.
+  delete layouts still referenced by a container directory (running or
+  stopped).
 * `crabtainer image rm <name>` / `rm .` removes downloaded images.
 * `system prune` and `volume prune` are currently **no-op stubs** — not
   implemented yet.

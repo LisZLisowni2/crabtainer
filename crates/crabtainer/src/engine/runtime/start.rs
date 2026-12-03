@@ -66,9 +66,9 @@ pub async fn restart_container(container_id: String) -> Result<(), Box<dyn std::
 /// Starts a previously stopped container from its stored [`RuntimeConfig`].
 ///
 /// The container is re-spawned with the exact options it was created with
-/// (layout, args, limits, ports, volumes, restart policy). Detached
-/// containers are spawned in the background; foreground containers block
-/// until they exit. Active containers are rejected.
+/// (layout, args, limits, ports, volumes, restart policy, and networks).
+/// Detached containers are spawned in the background; foreground containers
+/// block until they exit. Active containers are rejected.
 ///
 /// # Arguments
 ///

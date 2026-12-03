@@ -41,7 +41,10 @@ sudo crabtainer run --rm myapp-v1
 * `--rm` cleans up the container's overlay layers and config as soon as the
   process exits.
 * `-n/--name` gives the container a stable, unique name to target with later
-  commands.
+  commands. The name also resolves to the container's address from other
+  containers on a shared network (see [Networking](networking.md)).
+* `--network <NAME>` (repeatable) attaches the container to one or more
+  bridge networks; with no flag it joins `default`. The first is primary.
 
 For all flags see [CLI Reference — run](cli-reference.md#run--create-and-start-a-container).
 
@@ -52,7 +55,7 @@ For all flags see [CLI Reference — run](cli-reference.md#run--create-and-start
 | `crabtainer ps` | List all containers with their current status. |
 | `crabtainer stop <name>` | Send `SIGTERM` (only `Active` containers). |
 | `crabtainer start <name>` | Start a stopped container again with its original options (detached containers re-spawn detached). |
-| `crabtainer restart <name>` | Stop, then start, an `Active` container. |
+| `crabtainer restart <name>` | Stop, then start, an `Active` container (reusing its stored options). |
 | `crabtainer exec [-i] [-t] <name> <cmd>` | Run a command inside a running container — `-t` gives a PTY, `-i` forwards stdin (`-it` for a shell). |
 | `crabtainer inspect <name>` | Print the persisted `config.json` (runtime state). |
 | `crabtainer logs <name>` | View `container.log` in `less` (detached containers). |
@@ -60,20 +63,21 @@ For all flags see [CLI Reference — run](cli-reference.md#run--create-and-start
 
 ## Restart policies
 
-Set with `-r/--restart` when running (or baked into the layout):
+Set with `-r/--restart` when running a container:
 
 | Policy | Restart behavior |
 | --- | --- |
 | `never` (default) | Never restarted. |
-| `on-failure` | Restarted only if the container exited with an error. |
-| `unless-stopped` | Restarted unless it was explicitly stopped. |
-| `always` | Always restarted. |
+| `on-failure` | Restarted only if the container exited with an error (`Error` state). |
+| `unless-stopped` | Restarted unless it was explicitly stopped (`Stopped` state). |
+| `always` | Restarted unless it was explicitly stopped (currently the same behavior as `unless-stopped`). |
 
-Detached containers with a restart policy are re-spawned after a crash or
-host reboot by the autostart pass — run `crabtainer system autostart`
-manually, or let it run from systemd at boot (installed by
-`crabtainer system init`, which creates a `crabtainer-autostart.service`
-pointing at the current binary).
+Detached containers with a restart policy are re-spawned on the next host boot
+— or when `crabtainer system autostart` is run — if their recorded state calls
+for it. Because there is no daemon, a crashed container stays in its exit
+state until that pass runs. Autostart runs from systemd at boot when
+`crabtainer system init` has installed the `crabtainer-autostart.service`
+unit (pointing at the current binary).
 
 ## Signals & exit behavior
 

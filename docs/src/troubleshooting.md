@@ -3,7 +3,7 @@
 Common problems you may hit when building or running containers, and what to
 do about them.
 
-## "You must run crabtainer as root"
+## "You have to run this command with sudo privileges"
 
 The runtime operations touch namespaces, cgroups, overlayfs, and iptables —
 all privileged. Run every command with `sudo`:
@@ -45,51 +45,60 @@ iptables -t nat -L POSTROUTING      # should show a MASQUERADE rule
 * Make sure the host isn't already listening on the host-side port.
 * Port ranges must have equal sizes (`-p 1000-2000:1000-2000`); mixing a
   single port with a range is rejected.
-* Check the `DNAT` rules in the `CRABTAINER` chain:
+* Forwarding is TCP-only; UDP ports are not forwarded.
+* Check the NAT rules directly:
 
 ```bash
-iptables -t nat -L CRABTAINER
+iptables -t nat -L PREROUTING   # -j DNAT --to-destination <container-ip>:<port>
+iptables -t nat -L OUTPUT       # localhost traffic to the host port
 ```
 
 ## Subnet conflict (172.19.0.0/16)
 
-The bridge subnet, gateway, and bridge name (`crabtainer0`) are hardcoded. If
-`172.19.0.0/16` collides with another network on the host (LAN, Docker,
-VPN…), containers will misbehave. Stopping the conflicting network, or
-relocating Crabtainer to a host where the subnet is free, resolves it.
+The **default** network's subnet, gateway, and bridge name (`crabtainer0`) are
+hardcoded. If `172.19.0.0/16` collides with another network on the host (LAN,
+Docker, VPN…), create and use a custom network with a free subnet instead:
+
+```bash
+sudo crabtainer network create alt --subnet 10.42.0.0/16
+sudo crabtainer run --network alt myapp-v1
+```
 
 ## IPAM got out of sync
 
 If containers start getting duplicate IPs (or you restored from a snapshot),
-reset the lease database while all containers are stopped:
+reset the lease database of the affected network while all containers are
+stopped. Each network keeps its own leases:
 
 ```bash
 sudo crabtainer ps            # confirm nothing is Active
-sudo rm /var/lib/crabtainer/ipam.json
+sudo rm /var/lib/crabtainer/networks/default/ipam.json
 ```
 
-The pool is re-seeded the next time a container starts.
+The pool is re-seeded the next time a container starts. Replace `default`
+with the network name whose leases you want to reset.
 
 ## A container shows `Active` after a host reboot
 
 Crabtainer is daemonless: without a running process, nothing reaps it
 immediately. The next `crabtainer ps` (or any containers command) runs a
-refresh that compares the stored `boot_id` with the current one, marks such
-containers `Exited`, and — for detached containers with a suitable restart
-policy — re-spawns them (`crabtainer system autostart`).
+refresh that compares the stored `boot_id` with the current one and marks such
+containers `Exited`. Re-spawning detached containers is a separate
+`crabtainer system autostart` pass (run at boot by the systemd unit).
 
-## `crabtainer build` fails with "Layout already exists"
+## `crabtainer build` warns "Layout ... already exists"
 
-Tags are unique. Remove the existing layout first — but a layout that is
-still referenced by a container cannot be removed:
+Tags are unique, and `build` does **not** wipe an existing layout: it warns
+and builds on top of the old directory. Remove the existing layout first —
+but a layout that is still referenced by a container cannot be removed:
 
 ```bash
-sudo crabtainer layout ps
+sudo crabtainer layout ls
 sudo crabtainer layout rm myapp-v1
 sudo crabtainer build -t myapp-v1
 ```
 
-## `crabtainer init` not on `PATH`
+## `crabtainer_init` not on `PATH`
 
 The examples in these docs use the built binaries directly. Either build with
 `cargo build --release` and reference `./target/release/crabtainer`, or copy

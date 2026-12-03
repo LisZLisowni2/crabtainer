@@ -49,8 +49,8 @@ impl CrabtainerPaths {
         Self::base_dir().join("networks")
     }
 
-    /// Creates the `images`, `containers`, `layouts`, and `volumes`
-    /// directories under the base dir, if they do not exist yet.
+    /// Creates the `images`, `containers`, `layouts`, `volumes`, and
+    /// `networks` directories under the base dir, if they do not exist yet.
     ///
     /// # Errors
     ///
