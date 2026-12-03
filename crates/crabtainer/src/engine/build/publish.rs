@@ -1,10 +1,23 @@
 //! # Publish handler
 //!
-//! This module converts layout to image to use it as reusable component.
+//! Converts a built layout into a reusable image in the image store: the
+//! layout's `rootfs/` becomes `layer_0.tar.gz` and its OCI config is reduced
+//! to the image fields (env, entrypoint, cmd) used by `FROM`.
 
 use crate::engine::support::paths::CrabtainerPaths;
 use oci_spec::image::{ConfigBuilder, ImageConfigurationBuilder};
 
+/// Publishes the layout `tag` as an image stored under `name`.
+///
+/// Fails (with a message) when an image with that name already exists. The
+/// rootfs is archived with the host `tar` command and moved next to the new
+/// image's `config.json`; a failed move removes the partially created image
+/// directory.
+///
+/// # Arguments
+///
+/// * `tag` - Tag of the layout in the layout store.
+/// * `name` - Alias to store the generated image under.
 pub async fn publish_layout(tag: String, name: String) {
     let store = CrabtainerPaths::layout_store_dir();
     let image_store = CrabtainerPaths::image_store_dir();

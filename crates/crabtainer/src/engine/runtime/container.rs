@@ -1,11 +1,12 @@
 //! Container lifecycle: spawn, run, and teardown.
 //!
 //! This module is the heart of the runtime. It sets up the overlay rootfs,
-//! mounts pseudo-filesystems and volumes, creates the kernel namespaces
-//! (UTS, PID, mount, network), applies cgroup limits, attaches networking,
-//! pivots the root, and finally execs the container command through
-//! `/dev/.crabtainer_init`. Both foreground ([`run_container`]) and detached
-//! ([`spawn_detach_container`]) execution live here.
+//! mounts pseudo-filesystems, volumes, and a generated `/etc/hosts`, creates
+//! the kernel namespaces (UTS, PID, mount, network), applies cgroup limits,
+//! attaches one veth per requested network (allocating an IP from each
+//! network's IPAM), pivots the root, and finally execs the container command
+//! through `/dev/.crabtainer_init`. Both foreground ([`run_container`]) and
+//! detached ([`spawn_detach_container`]) execution live here.
 
 use crate::engine::runtime::cgroups::{attach_process_to_cgroup, setup_cgroups};
 use crate::engine::runtime::hosts;
@@ -91,8 +92,10 @@ fn resolve_memory_limit(memory_limit: &Option<f64>, layout_memory_limit: Option<
 /// deletes the cgroup, unmounts the overlay, and (with `--rm`) deletes the
 /// container directory.
 ///
-/// A runtime `config.json` is written with the container marked `Active`,
-/// and the network bridge/IPAM are set up before the process is spawned.
+/// A runtime `config.json` is written with the container marked `Active`.
+/// Every requested network's bridge is ensured and an IP is leased from that
+/// network's IPAM before the process is spawned; a per-container `/etc/hosts`
+/// is generated as well.
 ///
 /// # Arguments
 ///
@@ -467,6 +470,8 @@ pub async fn spawn_detach_container(
                 )
                 .unwrap();
 
+                hosts::refresh_all_hosts();
+
                 let _ = nix::unistd::write(write_fd, b"1");
 
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -601,6 +606,8 @@ pub async fn spawn_detach_container(
                     let _ = fs::write(container_workdir_clone.join("config.json"), config);
                 }
 
+                hosts::refresh_all_hosts();
+
                 dup2_stdout(&saved_stdout).expect("[ERROR] Failed to restore stdout");
                 dup2_stderr(&saved_stderr).expect("[ERROR] Failed to restore stderr");
                 dup2_stdin(&saved_stdin).expect("[ERROR] Failed to restore stdin");
@@ -626,9 +633,10 @@ pub async fn spawn_detach_container(
 
 /// Runs a container in the foreground, blocking until it exits.
 ///
-/// Mirrors [`spawn_detach_container`]'s setup (network, IPAM, overlay
-/// mounts, volumes, `/dev/.crabtainer_init`, cgroups, namespaces) but keeps
-/// stdio attached to the caller. On exit the container's port forwarding,
+/// Mirrors [`spawn_detach_container`]'s setup (named networks, per-network
+/// IPAM, generated `/etc/hosts`, overlay mounts, volumes,
+/// `/dev/.crabtainer_init`, cgroups, namespaces) but keeps stdio attached to
+/// the caller. On exit the container's port forwarding,
 /// cgroup, and overlay mount are cleaned up, `config.json` is updated with
 /// the final status, and the container directory is removed when `--rm` is
 /// set.
@@ -950,6 +958,8 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     )
     .unwrap();
 
+    hosts::refresh_all_hosts();
+
     for (i, (m, ip)) in managers.iter().zip(&ips).enumerate() {
         m.attach_container(container_id.as_str(), child_pid.as_raw(), *ip, i)
             .await
@@ -1035,6 +1045,8 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
             .into_bytes(),
     )
     .unwrap();
+
+    hosts::refresh_all_hosts();
 
     if opts.rm {
         fs::remove_dir_all(&container_workdir)

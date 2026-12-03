@@ -68,16 +68,16 @@ sudo ./target/release/crabtainer run myapp-v1
 
 # Run in background with resource limits and port forwarding
 sudo ./target/release/crabtainer run -d --name production-app \
-  -C 2.0 -M 1024 -p 8080:80 myapp-v1
+  -C 2.0 -M 536870912 -p 8080:80 myapp-v1
 
 # Override the default command
 sudo ./target/release/crabtainer run -c /bin/sh myapp-v1
 ```
 
 > [!NOTE]
-> `-M` takes a **number of megabytes** (e.g. `-M 1024`, not `1024m`). The
-> `m`/`g` suffix style is only used by the `MEMORY_LIMIT` instruction inside
-> a Crabtainerfile.
+> `-M` is written to the cgroup's `memory.max` **as a raw byte count**: use
+> `-M 536870912` for 512 MiB. The `m`/`g` suffix style is only used by the
+> `MEMORY_LIMIT` instruction inside a Crabtainerfile.
 
 ## Step 6: Manage the Container
 

@@ -2,7 +2,8 @@
 //!
 //! On boot (via the systemd autostart service or `system autostart`) this
 //! module walks the runtime directory and re-spawns every detached container
-//! whose [`RestartPolicy`] says it should still be running.
+//! whose [`RestartPolicy`] says it should still be running, preserving its
+//! stored layout, command, limits, ports, volumes, and networks.
 
 use crate::engine::runtime::container::spawn_detach_container;
 use crate::engine::runtime::network::{Ipam, Network};
@@ -21,8 +22,9 @@ use crate::engine::support::paths::CrabtainerPaths;
 /// - `UnlessStopped` — restarted unless the container was explicitly stopped.
 /// - `OnFailure` — restarted only when the container exited with an error.
 ///
-/// Before restarting, every container's IPAM lease is released so the fresh
-/// spawn can re-allocate an address. Containers without a readable
+/// Before restarting, each container's lease in the default network's IPAM
+/// store is released so the fresh spawn can re-allocate an address; other
+/// networks reuse their existing leases. Containers without a readable
 /// `config.json` are skipped.
 ///
 /// # Errors

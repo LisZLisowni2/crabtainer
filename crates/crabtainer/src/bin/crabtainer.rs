@@ -4,9 +4,10 @@
 //!
 //! Subcommands cover the full lifecycle: [`build`](Commands::Build) layouts
 //! from a `Crabtainerfile`, [`run`](Commands::Run) containers (foreground or
-//! detached), and manage containers (`ps`, `stop`, `rm`, `start`,
-//! `restart`, `exec`, `inspect`, `logs`), images, layouts, volumes, and
-//! system configuration (`system init`, `system autostart`).
+//! detached, optionally attached to one or more [`network`s](Commands::Network)),
+//! and manage containers (`ps`, `stop`, `rm`, `start`, `restart`, `exec`,
+//! `inspect`, `logs`), images, layouts, volumes, networks, and system
+//! configuration (`system init`, `system autostart`).
 //!
 //! Every invocation requires root privileges (checked at startup).
 
@@ -85,7 +86,7 @@ enum Commands {
         #[arg(long, action = clap::ArgAction::Append, default_values_t = vec!["default".to_string()])]
         network: Vec<String>,
 
-        /// Set maximum memoryt limit specified in MB
+        /// Set maximum memory limit in bytes (written to memory.max as-is)
         #[arg(short = 'M', long)]
         memory_limit: Option<f64>,
 
@@ -180,12 +181,14 @@ enum Commands {
         action: VolumeActions,
     },
 
+    /// Manage virtual bridge networks
     Network {
         #[command(subcommand)]
         action: NetworkActions,
     },
 }
 
+/// Subcommands for managing virtual bridge networks.
 #[derive(Subcommand)]
 enum NetworkActions {
     /// Create a new network
@@ -220,8 +223,9 @@ enum VolumeActions {
 /// Subcommands for system-level crabtainer configuration.
 #[derive(Subcommand)]
 enum SystemActions {
+    /// Remove unused system data (not implemented yet)
     Prune,
-    /// Initialize mandatory crabtainer's configuration across system  
+    /// Initialize mandatory crabtainer's configuration across system
     Init,
     /// Enable autostart via systemd (in future other init systems)
     Autostart,
@@ -274,7 +278,7 @@ enum LayoutActions {
         /// Specific tag name of layout
         tag: String,
 
-        /// Name for new image
+        /// Alias to store the generated image under
         name: String,
     },
 }
@@ -1091,9 +1095,9 @@ mod tests {
             "koza:/app/",
             "-v",
             "$(pwd)/data:/app/",
-            "-N",
+            "--network",
             "first",
-            "-N",
+            "--network",
             "second",
             "-C",
             "1.5",

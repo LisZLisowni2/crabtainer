@@ -8,9 +8,10 @@
 //! - [`build`](engine::build) — turning a `Crabtainerfile` into a buildable
 //!   layout: instruction parsing, per-step execution, and OCI spec generation.
 //! - [`runtime`](engine::runtime) — running containers: lifecycle
-//!   orchestration, cgroups, networking/IPAM, autostart, exec, and stop.
+//!   orchestration, cgroups, named networks and per-network IPAM, generated
+//!   `/etc/hosts` name resolution, autostart, exec, and stop.
 //! - [`support`](engine::support) — shared low-level infrastructure: on-disk
-//!   store layout and test utilities.
+//!   store layout, host system configuration, and test utilities.
 //!
 //! The companion `crabtainer_init` binary acts as PID 1 inside each container
 //! and is exec'd via `/dev/.crabtainer_init`.

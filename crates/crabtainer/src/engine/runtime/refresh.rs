@@ -1,8 +1,9 @@
 //! Detecting and reconciling dead containers.
 //!
 //! Called before most CLI operations, this module marks containers whose
-//! process is gone (including after a host reboot) as exited, frees their
-//! IPAM leases, and unmounts their overlay rootfs.
+//! process is gone (including after a host reboot) as exited, releases their
+//! IP address lease, unmounts their overlay rootfs, and refreshes the
+//! generated `/etc/hosts` files of the remaining containers.
 
 use crate::engine::runtime::network::{Ipam, Network};
 use crate::engine::runtime::options::{ContainerStatus, RuntimeConfig};
@@ -60,11 +61,13 @@ fn is_container_alive(pid: i32, saved_boot_id: Option<String>, current_boot_id: 
 /// For each dead container this:
 ///
 /// 1. writes `status = Exited` and `pid = 0` back to its `config.json`,
-/// 2. releases its IPAM lease and records the freed IP in the report,
+/// 2. releases the container's IPAM lease and records its primary IP in the
+///    report,
 /// 3. detaches (unmounts) the container's merged overlay rootfs.
 ///
-/// Containers without a readable config are skipped. Returns a
-/// [`RefreshReport`] summarizing the changes.
+/// When any container changed, `/etc/hosts` files are regenerated for the
+/// remaining active containers. Containers without a readable config are
+/// skipped. Returns a [`RefreshReport`] summarizing the changes.
 ///
 /// # Errors
 ///
@@ -142,6 +145,10 @@ pub async fn refresh_container_states() -> Result<RefreshReport, Box<dyn std::er
                 report.updated_containers.push(name.to_string());
             }
         }
+    }
+
+    if !report.updated_containers.is_empty() {
+        crate::engine::runtime::hosts::refresh_all_hosts();
     }
 
     Ok(report)
