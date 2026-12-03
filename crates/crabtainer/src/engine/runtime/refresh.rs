@@ -144,5 +144,9 @@ pub async fn refresh_container_states() -> Result<RefreshReport, Box<dyn std::er
         }
     }
 
+    if !report.updated_containers.is_empty() {
+        crate::engine::runtime::hosts::refresh_all_hosts();
+    }
+
     Ok(report)
 }

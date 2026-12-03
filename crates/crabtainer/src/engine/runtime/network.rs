@@ -15,7 +15,7 @@ use rtnetlink::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, read_to_string};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
@@ -320,6 +320,7 @@ impl Ipam {
     /// be read or written.
     pub fn new<P: AsRef<Path>>(subnet_cidr: &str, db_path: P) -> Result<Self, IpamError> {
         let path = db_path.as_ref().to_path_buf();
+        let _flock = Self::lock_db(&path)?;
 
         let state = if path.exists() {
             let mut file = File::open(&path)?;
@@ -380,6 +381,8 @@ impl Ipam {
     /// state is persisted before returning.
     pub async fn allocate(&self, container_id: &String) -> Result<Ipv4Addr, IpamError> {
         let mut state = self.state.lock().await;
+        let _flock = Self::lock_db(&self.db_path)?;
+        *state = Self::load_state(&self.db_path)?;
 
         if let Some(&ip) = state.allocations.get(container_id) {
             return Ok(ip);
@@ -408,6 +411,8 @@ impl Ipam {
     /// lease. The updated state is persisted before returning.
     pub async fn release(&self, container_id: &String) -> Result<Ipv4Addr, IpamError> {
         let mut state = self.state.lock().await;
+        let _flock = Self::lock_db(&self.db_path)?;
+        *state = Self::load_state(&self.db_path)?;
 
         let released_ip = state
             .allocations
@@ -416,6 +421,26 @@ impl Ipam {
 
         self.persist_sync(&state)?;
         Ok(released_ip)
+    }
+
+    fn lock_db(db_path: &Path) -> Result<File, IpamError> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(db_path.with_extension("lock"))?;
+
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn load_state(db_path: &Path) -> Result<IpamState, IpamError> {
+        let contents = read_to_string(db_path)?;
+        Ok(serde_json::from_str(&contents)?)
     }
 
     /// Persists `state` to the database atomically (temp file + rename).

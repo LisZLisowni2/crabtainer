@@ -467,6 +467,8 @@ pub async fn spawn_detach_container(
                 )
                 .unwrap();
 
+                hosts::refresh_all_hosts();
+
                 let _ = nix::unistd::write(write_fd, b"1");
 
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -600,6 +602,8 @@ pub async fn spawn_detach_container(
                 if let Ok(config) = serde_json::to_string_pretty(&runtime_config) {
                     let _ = fs::write(container_workdir_clone.join("config.json"), config);
                 }
+
+                hosts::refresh_all_hosts();
 
                 dup2_stdout(&saved_stdout).expect("[ERROR] Failed to restore stdout");
                 dup2_stderr(&saved_stderr).expect("[ERROR] Failed to restore stderr");
@@ -950,6 +954,8 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
     )
     .unwrap();
 
+    hosts::refresh_all_hosts();
+
     for (i, (m, ip)) in managers.iter().zip(&ips).enumerate() {
         m.attach_container(container_id.as_str(), child_pid.as_raw(), *ip, i)
             .await
@@ -1035,6 +1041,8 @@ pub async fn run_container(opts: ContainerOptions, container_id: String) -> Resu
             .into_bytes(),
     )
     .unwrap();
+
+    hosts::refresh_all_hosts();
 
     if opts.rm {
         fs::remove_dir_all(&container_workdir)

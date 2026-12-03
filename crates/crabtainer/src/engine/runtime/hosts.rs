@@ -58,7 +58,6 @@ pub fn write_hosts(
     networks: &[String],
 ) -> std::io::Result<PathBuf> {
     let path = container_dir.join("hosts");
-    println!("{}", path.display());
     std::fs::write(&path, render_hosts(name, ip, networks, &read_all_configs()))?;
     Ok(path)
 }
@@ -83,6 +82,64 @@ pub fn bind_hosts(merged_rootfs: &Path, hosts_file: &Path) -> Result<(), String>
         None::<&str>,
     )
     .map_err(|e| format!("Failed to bind /etc/hosts: {}", e))
+}
+
+fn lock_hosts() -> Option<std::fs::File> {
+    let path = CrabtainerPaths::base_dir().join("hosts.lock");
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .ok()?;
+
+    file.lock().ok()?;
+    Some(file)
+}
+
+pub fn refresh_all_hosts() {
+    let _lock = lock_hosts();
+    if _lock.is_none() {
+        eprintln!("[WARN] Could not lock hosts. Updating without lock");
+    }
+
+    let configs = read_all_configs();
+
+    let Ok(dir) = std::fs::read_dir(CrabtainerPaths::runtime_dir()) else {
+        return;
+    };
+
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let hosts_path = path.join("hosts");
+        if !hosts_path.exists() {
+            continue;
+        }
+
+        let Some(me) = std::fs::read_to_string(path.join("config.json"))
+            .ok()
+            .and_then(|j| serde_json::from_str::<RuntimeConfig>(&j).ok())
+        else {
+            continue;
+        };
+
+        if me.status != ContainerStatus::Active {
+            continue;
+        }
+
+        let new = render_hosts(&me.container_name, me.ip_address, &me.networks, &configs);
+        if std::fs::read_to_string(&hosts_path).ok().as_deref() == Some(new.as_str()) {
+            continue;
+        }
+
+        if let Err(e) = std::fs::write(&hosts_path, new) {
+            eprintln!(
+                "[WARN] Failed to update hosts for {}: {}",
+                me.container_name, e
+            );
+        }
+    }
 }
 
 #[cfg(test)]
